@@ -21,6 +21,8 @@ Estado: implementada en el repositorio. Los flujos de operaciones y la integraci
 
 ## Fase 2: WhatsApp y solicitudes
 
+Estado: implementación y simulación local verificadas. Evolution API v2.3.7 inicia en Docker y el webhook por instancia se configuró. La prueba con un WhatsApp real y la clave de OpenAI queda pendiente de vinculación y configuración manual por el usuario.
+
 - Integrar Evolution API: recepción de mensajes, envío, archivos y correlación de respuestas.
 - Registrar usuarios de WhatsApp, solicitudes, asignaciones, estados y aprobaciones en la base de datos.
 - Implementar mensajes al administrador, aprobación o rechazo en lenguaje natural con validación determinista, recordatorios cada 30 minutos y protección contra duplicados.

@@ -1,4 +1,28 @@
 services:
+  app:
+    profiles: [app]
+    build: .
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DATABASE_URL: mysql://refugio:${MYSQL_PASSWORD:-local-only-change-me}@mysql:3306/refugio
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      WHATSAPP_MODE: ${WHATSAPP_MODE:-mock}
+      EVOLUTION_BASE_URL: http://evolution:8080
+      EVOLUTION_API_KEY: ${EVOLUTION_AUTH_KEY:-}
+      EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-refugio}
+      EVOLUTION_WEBHOOK_SECRET: ${EVOLUTION_WEBHOOK_SECRET:-}
+      EVOLUTION_WEBHOOK_URL: ${EVOLUTION_WEBHOOK_URL:-http://app:3000/api/webhooks/evolution}
+      ALLOW_SIMULATION_WHATSAPP: ${ALLOW_SIMULATION_WHATSAPP:-false}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+    ports:
+      - "127.0.0.1:3000:3000"
   mysql:
     image: mysql:8.4
     restart: unless-stopped

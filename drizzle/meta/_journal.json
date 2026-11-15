@@ -8,6 +8,13 @@
       "when": 1794776168516,
       "tag": "0000_complete_ben_parker",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1794777626796,
+      "tag": "0001_fast_harpoon",
+      "breakpoints": true
     }
   ]
 }

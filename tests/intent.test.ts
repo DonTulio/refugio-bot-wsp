@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { IntentAgent } from '../src/agent/intent.js'
+import type { AppConfig } from '../src/config.js'
+
+const agent = new IntentAgent({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna' } as AppConfig)
+
+test('approval requires an affirmative decision, not a similar prefix', async () => {
+  assert.equal((await agent.adminIntent('sí')).decision, 'approve')
+  assert.equal((await agent.adminIntent('sigue pendiente')).decision, 'unclear')
+  assert.equal((await agent.adminIntent('no')).decision, 'reject')
+})
+
+test('explicit administrator amount can override the proposed amount', async () => {
+  const intent = await agent.adminIntent('crea el usuario, pero el monto es de 15.000')
+  assert.equal(intent.decision, 'approve')
+  assert.equal(intent.amount, 15000)
+})
+
+test('customer intent extracts only explicit amounts', async () => {
+  assert.deepEqual(await agent.clientIntent('transferí $20.000'), { kind: 'recharge', amount: 20000 })
+  assert.deepEqual(await agent.clientIntent('quiero registrarme'), { kind: 'registration', amount: null })
+})

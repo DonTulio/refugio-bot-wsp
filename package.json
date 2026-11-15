@@ -17,6 +17,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "admin:create": "tsx src/scripts/create-admin.ts",
+    "evolution:webhook": "node --env-file=.env.evolution dist/scripts/configure-evolution-webhook.js",
+    "test": "tsx --test tests/*.test.ts",
     "check": "npm run build"
   },
   "dependencies": {
@@ -25,6 +27,7 @@
     "drizzle-orm": "^0.45.4",
     "fastify": "^5.12.8",
     "mysql2": "^3.24.6",
+    "openai": "^7.57.0",
     "vue": "^3.5.45"
   },
   "devDependencies": {

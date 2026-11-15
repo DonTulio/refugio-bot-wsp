@@ -1,15 +1,18 @@
-import { createHmac } from 'node:crypto'
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
-import { and, eq, gt } from 'drizzle-orm'
-import { admins, adminSessions, auditEvents } from '../db/schema.js'
+import { and, desc, eq, gt, inArray } from 'drizzle-orm'
+import { admins, adminSessions, auditEvents, contacts, outgoingMessages, requests } from '../db/schema.js'
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
+import { FlowService } from '../flow/service.js'
+import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import type { Pool } from 'mysql2/promise'
+import type { FastifyReply, FastifyRequest } from 'fastify'
 
 const COOKIE = 'refugio_session'
 const SESSION_MS = 12 * 60 * 60 * 1000
@@ -30,8 +33,9 @@ function csrfToken(secret: string, token: string): string {
 }
 
 export function createApp(config: AppConfig, db: Database, pool: Pool) {
+  const flow = new FlowService(config, db)
   const app = Fastify({
-    logger: { redact: ['req.headers.cookie', 'req.headers.authorization', 'res.headers.set-cookie'] },
+    logger: { redact: ['req.headers.cookie', 'req.headers.authorization', 'req.headers.x-webhook-secret', 'res.headers.set-cookie'] },
     bodyLimit: 64 * 1024,
     requestTimeout: 15_000,
   })
@@ -66,6 +70,15 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const [admin] = await db.select({ id: admins.id, username: admins.username }).from(admins)
       .where(eq(admins.id, session.adminId)).limit(1)
     return admin ? { admin, token } : null
+  }
+
+  async function adminAccess(request: FastifyRequest, reply: FastifyReply, mutation = false) {
+    const session = await currentSession(request.headers.cookie)
+    if (!session) { reply.code(401).send({ error: 'No autenticado' }); return null }
+    if (mutation && request.headers['x-csrf-token'] !== csrfToken(config.sessionSecret, session.token)) {
+      reply.code(403).send({ error: 'Solicitud no autorizada' }); return null
+    }
+    return session.admin
   }
 
   app.post<{ Body: { username?: unknown; password?: unknown } }>('/api/auth/login', {
@@ -110,6 +123,101 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     reply.header('Set-Cookie', sessionCookie('', config.nodeEnv === 'production', 0))
     return { ok: true }
   })
+
+  app.post('/api/webhooks/evolution', { bodyLimit: 6 * 1024 * 1024 }, async (request, reply) => {
+    if (config.whatsappMode !== 'evolution') return reply.code(404).send({ error: 'No encontrado' })
+    const expected = Buffer.from(config.evolutionWebhookSecret!)
+    const received = Buffer.from(String(request.headers['x-webhook-secret'] ?? ''))
+    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+      return reply.code(401).send({ error: 'No autorizado' })
+    }
+    const inbound = parseEvolutionWebhook(request.body, config.evolutionInstance)
+    if (!inbound) return { accepted: false }
+    await flow.accept(inbound)
+    return { accepted: true }
+  })
+
+  app.get('/api/admin/requests', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const rows = await db.select({ id: requests.id, code: requests.code, contactJid: requests.contactJid,
+      kind: requests.kind, status: requests.status, requestedAmount: requests.requestedAmount,
+      approvedAmount: requests.approvedAmount, summary: requests.summary, hasProof: requests.hasProof,
+      assignedAdminId: requests.assignedAdminId, adminReason: requests.adminReason,
+      createdAt: requests.createdAt, updatedAt: requests.updatedAt })
+      .from(requests).orderBy(desc(requests.createdAt)).limit(100)
+    return { requests: rows }
+  })
+
+  app.get('/api/admin/messages', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const rows = await db.select({ id: outgoingMessages.id, recipientJid: outgoingMessages.recipientJid,
+      body: outgoingMessages.body, status: outgoingMessages.status, mediaMime: outgoingMessages.mediaMime,
+      remoteMessageId: outgoingMessages.remoteMessageId, createdAt: outgoingMessages.createdAt })
+      .from(outgoingMessages).orderBy(desc(outgoingMessages.id)).limit(100)
+    return { messages: rows }
+  })
+
+  app.get('/api/admin/contacts', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const rows = await db.select({ jid: contacts.jid, name: contacts.name, createdAt: contacts.createdAt,
+      lastMessageAt: contacts.lastMessageAt }).from(contacts).orderBy(desc(contacts.lastMessageAt)).limit(100)
+    return { contacts: rows }
+  })
+
+  app.post<{ Body: { phone: string } }>('/api/admin/me/whatsapp', {
+    schema: { body: { type: 'object', required: ['phone'], additionalProperties: false,
+      properties: { phone: { type: 'string', minLength: 8, maxLength: 100 } } } },
+  }, async (request, reply) => {
+    const admin = await adminAccess(request, reply, true)
+    if (!admin) return
+    const raw = request.body.phone.trim()
+    const jid = /^\d{8,20}$/.test(raw) ? `${raw}@s.whatsapp.net` : raw
+    if (!/^\d{5,20}@(s\.whatsapp\.net|lid)$/.test(jid)) return reply.code(400).send({ error: 'Número o ID de WhatsApp inválido' })
+    const [current] = await db.select({ jid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
+    if (current?.jid && current.jid !== jid) {
+      const [pending] = await db.select({ id: requests.id }).from(requests)
+        .where(and(eq(requests.assignedAdminId, admin.id), inArray(requests.status, ['collecting', 'awaiting_approval', 'approved']))).limit(1)
+      if (pending) return reply.code(409).send({ error: 'Resuelve primero las solicitudes asignadas antes de cambiar tu número' })
+    }
+    try { await db.update(admins).set({ whatsappJid: jid }).where(eq(admins.id, admin.id)) }
+    catch { return reply.code(409).send({ error: 'Ese número ya está asignado a otro administrador' }) }
+    await db.insert(auditEvents).values({ adminId: admin.id, event: 'admin.whatsapp.updated' })
+    return { jid }
+  })
+
+  app.get('/api/admin/me', async (request, reply) => {
+    const admin = await adminAccess(request, reply)
+    if (!admin) return
+    const [record] = await db.select({ username: admins.username, whatsappJid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
+    return { ...record, whatsappMode: config.whatsappMode, agentEnabled: !!config.openaiApiKey, model: config.openaiModel }
+  })
+
+  app.post<{ Body: { sender: string; text: string; mediaData?: string; mediaMime?: string; quotedMessageId?: string } }>('/api/admin/simulate', {
+    bodyLimit: 4 * 1024 * 1024,
+    schema: { body: { type: 'object', required: ['sender', 'text'], additionalProperties: false,
+      properties: { sender: { type: 'string', minLength: 8, maxLength: 100 }, text: { type: 'string', maxLength: 4000 },
+        mediaData: { type: 'string', maxLength: 3_000_000 }, mediaMime: { type: 'string', maxLength: 100 },
+        quotedMessageId: { type: 'string', maxLength: 160 } } } },
+  }, async (request, reply) => {
+    if (!await adminAccess(request, reply, true)) return
+    if (config.whatsappMode !== 'mock' || config.nodeEnv === 'production') return reply.code(404).send({ error: 'Disponible solo en simulación local' })
+    const raw = request.body.sender.trim()
+    const senderJid = /^\d{8,20}$/.test(raw) ? `${raw}@s.whatsapp.net` : raw
+    if (!/^\d{5,20}@(s\.whatsapp\.net|lid)$/.test(senderJid)) return reply.code(400).send({ error: 'Remitente inválido' })
+    await flow.accept({ instance: 'mock', messageId: randomUUID(), senderJid,
+      text: request.body.text, mediaData: request.body.mediaData, mediaMime: request.body.mediaMime,
+      quotedMessageId: request.body.quotedMessageId })
+    await flow.tick()
+    return { accepted: true }
+  })
+
+  let timer: NodeJS.Timeout | undefined
+  app.addHook('onReady', async () => {
+    timer = setInterval(() => { void flow.tick().catch(error => app.log.error(error, 'Error del worker de mensajes')) }, 2000)
+    timer.unref()
+    await flow.tick()
+  })
+  app.addHook('onClose', async () => { if (timer) clearInterval(timer) })
 
   const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist')
   if (existsSync(webRoot)) {

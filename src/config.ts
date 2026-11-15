@@ -13,6 +13,16 @@ export function loadConfig() {
   if (sessionSecret.length < 32 || sessionSecret.startsWith('replace-with-')) {
     throw new Error('SESSION_SECRET debe ser un secreto aleatorio de al menos 32 caracteres')
   }
+  const whatsappMode = process.env.WHATSAPP_MODE ?? 'mock'
+  if (whatsappMode !== 'mock' && whatsappMode !== 'evolution') throw new Error('WHATSAPP_MODE inválido')
+  const evolutionWebhookSecret = process.env.EVOLUTION_WEBHOOK_SECRET
+  if (whatsappMode === 'evolution') {
+    for (const name of ['EVOLUTION_BASE_URL', 'EVOLUTION_API_KEY', 'EVOLUTION_INSTANCE']) required(name)
+    if (!evolutionWebhookSecret || evolutionWebhookSecret.length < 32 || evolutionWebhookSecret.startsWith('replace-with-')) {
+      throw new Error('EVOLUTION_WEBHOOK_SECRET debe ser un secreto aleatorio de al menos 32 caracteres')
+    }
+    if (process.env.ALLOW_SIMULATION_WHATSAPP !== 'true') throw new Error('La integración real solo puede iniciarse con ALLOW_SIMULATION_WHATSAPP=true durante la fase 2')
+  }
   return {
     nodeEnv: process.env.NODE_ENV ?? 'development',
     host: process.env.HOST ?? '127.0.0.1',
@@ -21,6 +31,13 @@ export function loadConfig() {
     databaseSsl: process.env.DATABASE_SSL === 'true',
     databaseSslCaFile: process.env.DATABASE_SSL_CA_FILE,
     sessionSecret,
+    whatsappMode,
+    evolutionBaseUrl: process.env.EVOLUTION_BASE_URL,
+    evolutionApiKey: process.env.EVOLUTION_API_KEY,
+    evolutionInstance: process.env.EVOLUTION_INSTANCE ?? 'refugio',
+    evolutionWebhookSecret,
+    openaiApiKey: process.env.OPENAI_API_KEY,
+    openaiModel: process.env.OPENAI_MODEL ?? 'gpt-6-luna',
   }
 }
 

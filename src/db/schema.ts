@@ -1,8 +1,9 @@
-import { mysqlTable, varchar, timestamp, bigint, index } from 'drizzle-orm/mysql-core'
+import { mysqlTable, varchar, timestamp, bigint, index, int, text, longtext, mysqlEnum, uniqueIndex } from 'drizzle-orm/mysql-core'
 
 export const admins = mysqlTable('admins', {
   id: varchar('id', { length: 36 }).primaryKey(),
   username: varchar('username', { length: 80 }).notNull().unique(),
+  whatsappJid: varchar('whatsapp_jid', { length: 100 }).unique(),
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 })
@@ -20,3 +21,66 @@ export const auditEvents = mysqlTable('audit_events', {
   event: varchar('event', { length: 80 }).notNull(),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 }, (table) => [index('audit_events_created_idx').on(table.createdAt)])
+
+export const contacts = mysqlTable('contacts', {
+  jid: varchar('jid', { length: 100 }).primaryKey(),
+  name: varchar('name', { length: 120 }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  lastMessageAt: timestamp('last_message_at').notNull().defaultNow(),
+})
+
+export const requests = mysqlTable('requests', {
+  id: varchar('id', { length: 36 }).primaryKey(),
+  code: varchar('code', { length: 12 }).notNull().unique(),
+  contactJid: varchar('contact_jid', { length: 100 }).notNull().references(() => contacts.jid),
+  kind: mysqlEnum('kind', ['registration', 'recharge', 'withdrawal']).notNull(),
+  status: mysqlEnum('status', ['collecting', 'awaiting_approval', 'approved', 'rejected', 'simulated', 'needs_review']).notNull(),
+  requestedAmount: bigint('requested_amount', { mode: 'number' }),
+  approvedAmount: bigint('approved_amount', { mode: 'number' }),
+  summary: text('summary'),
+  hasProof: int('has_proof').notNull().default(0),
+  assignedAdminId: varchar('assigned_admin_id', { length: 36 }).references(() => admins.id),
+  adminReason: text('admin_reason'),
+  nextReminderAt: timestamp('next_reminder_at'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+}, (table) => [
+  index('requests_contact_status_idx').on(table.contactJid, table.status),
+  index('requests_admin_status_idx').on(table.assignedAdminId, table.status),
+  index('requests_reminder_idx').on(table.status, table.nextReminderAt),
+])
+
+export const incomingMessages = mysqlTable('incoming_messages', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  instance: varchar('instance', { length: 80 }).notNull(),
+  messageId: varchar('message_id', { length: 160 }).notNull(),
+  senderJid: varchar('sender_jid', { length: 100 }).notNull(),
+  text: text('text'),
+  quotedMessageId: varchar('quoted_message_id', { length: 160 }),
+  mediaData: longtext('media_data'),
+  mediaMime: varchar('media_mime', { length: 100 }),
+  status: mysqlEnum('status', ['pending', 'processing', 'done', 'failed']).notNull().default('pending'),
+  leaseUntil: timestamp('lease_until'),
+  attempts: int('attempts').notNull().default(0),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex('incoming_instance_message_idx').on(table.instance, table.messageId),
+  index('incoming_status_lease_idx').on(table.status, table.leaseUntil),
+])
+
+export const outgoingMessages = mysqlTable('outgoing_messages', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  dedupeKey: varchar('dedupe_key', { length: 160 }).notNull().unique(),
+  requestId: varchar('request_id', { length: 36 }).references(() => requests.id),
+  recipientJid: varchar('recipient_jid', { length: 100 }).notNull(),
+  body: text('body').notNull(),
+  mediaData: longtext('media_data'),
+  mediaMime: varchar('media_mime', { length: 100 }),
+  remoteMessageId: varchar('remote_message_id', { length: 160 }),
+  status: mysqlEnum('status', ['pending', 'sending', 'sent', 'failed']).notNull().default('pending'),
+  attempts: int('attempts').notNull().default(0),
+  nextAttemptAt: timestamp('next_attempt_at').notNull().defaultNow(),
+  leaseUntil: timestamp('lease_until'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  sentAt: timestamp('sent_at'),
+}, (table) => [index('outgoing_status_next_idx').on(table.status, table.nextAttemptAt)])

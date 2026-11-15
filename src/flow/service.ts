@@ -1,0 +1,322 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import { and, asc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
+import type { AppConfig } from '../config.js'
+import type { Database } from '../db/client.js'
+import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests } from '../db/schema.js'
+import { IntentAgent } from '../agent/intent.js'
+import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
+
+const REMINDER_MS = 30 * 60 * 1000
+type Request = typeof requests.$inferSelect
+type Incoming = typeof incomingMessages.$inferSelect
+
+function duplicate(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'code' in error && error.code === 'ER_DUP_ENTRY'
+}
+function code(): string { return `R${randomBytes(4).toString('hex').toUpperCase()}` }
+function money(amount: number | null): string { return amount === null ? 'sin monto indicado' : `$${amount.toLocaleString('es-CL')}` }
+function label(kind: Request['kind']): string { return { registration: 'registro', recharge: 'recarga', withdrawal: 'retiro' }[kind] }
+function validAmount(value: number | null): value is number { return value !== null && Number.isSafeInteger(value) && value > 0 }
+
+export class FlowService {
+  private agent: IntentAgent
+  private evolution: EvolutionClient
+  private running = false
+
+  constructor(private config: AppConfig, private db: Database) {
+    this.agent = new IntentAgent(config)
+    this.evolution = new EvolutionClient(config)
+  }
+
+  async accept(message: Inbound): Promise<boolean> {
+    if (!/^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(message.senderJid)) return false
+    try {
+      await this.db.insert(incomingMessages).values({ instance: message.instance, messageId: message.messageId,
+        senderJid: message.senderJid, text: message.text, quotedMessageId: message.quotedMessageId,
+        mediaData: message.mediaData, mediaMime: message.mediaMime })
+      if (message.name) {
+        await this.db.insert(contacts).values({ jid: message.senderJid, name: message.name })
+          .onDuplicateKeyUpdate({ set: { name: message.name, lastMessageAt: new Date() } })
+      }
+      return true
+    } catch (error) {
+      if (duplicate(error)) return false
+      throw error
+    }
+  }
+
+  private async queue(key: string, jid: string, body: string, requestId?: string, mediaData?: string, mediaMime?: string) {
+    try {
+      await this.db.insert(outgoingMessages).values({ dedupeKey: key, recipientJid: jid, body: body.slice(0, 4000),
+        requestId, mediaData, mediaMime })
+    } catch (error) { if (!duplicate(error)) throw error }
+  }
+
+  private async ensureContact(jid: string) {
+    await this.db.insert(contacts).values({ jid }).onDuplicateKeyUpdate({ set: { lastMessageAt: new Date() } })
+  }
+
+  private async pendingFor(jid: string, kind?: Request['kind']) {
+    const active = await this.db.select().from(requests).where(and(eq(requests.contactJid, jid),
+      inArray(requests.status, ['collecting', 'awaiting_approval', 'approved']))).orderBy(asc(requests.createdAt)).limit(10)
+    return kind ? active.find(request => request.kind === kind) : active[0]
+  }
+
+  private async receiveClient(message: Incoming) {
+    await this.ensureContact(message.senderJid)
+    const recent = await this.db.select({ id: incomingMessages.id }).from(incomingMessages)
+      .where(and(eq(incomingMessages.senderJid, message.senderJid),
+        gt(incomingMessages.createdAt, new Date(Date.now() - 60_000)))).limit(10)
+    if (recent.length > 8) return
+
+    const active = await this.pendingFor(message.senderJid)
+    if (active?.status === 'collecting' && active.kind === 'recharge') {
+      if (!message.mediaData || !message.mediaMime) {
+        await this.queue(`client:proof:${message.id}`, message.senderJid, `Para la recarga ${active.code}, envía una foto o archivo del comprobante.`)
+        return
+      }
+      if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(message.mediaMime)) {
+        await this.queue(`client:proof-type:${message.id}`, message.senderJid, 'El comprobante debe ser una imagen JPG, PNG, WebP o un PDF. Envíalo nuevamente.')
+        return
+      }
+      let mediaData = message.mediaData
+      let mediaMime = message.mediaMime
+      if (mediaData.startsWith('{') && this.config.whatsappMode === 'evolution') {
+        const retrieved = await this.evolution.getMedia(JSON.parse(mediaData) as Record<string, unknown>)
+        mediaData = retrieved.base64
+        mediaMime = retrieved.mimetype
+      }
+      if (mediaData.length > 4_000_000) throw new Error('Comprobante demasiado grande')
+      await this.queue(`proof:${active.id}`, active.assignedAdminId ? await this.adminJid(active.assignedAdminId) : 'UNASSIGNED',
+        `Comprobante de solicitud ${active.code}`, active.id, mediaData, mediaMime)
+      await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
+        nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      await this.queue(`client:proof-ok:${active.id}`, message.senderJid, `Recibí el comprobante de la recarga ${active.code}. Quedó pendiente de revisión del administrador. Esta fase es una simulación.`)
+      return
+    }
+    if (active?.status === 'collecting' && active.kind === 'withdrawal') {
+      const details = (message.text ?? '').trim()
+      if (details.length < 8) {
+        await this.queue(`client:destination:${message.id}`, message.senderJid, `Para el retiro ${active.code}, escribe tus datos de cuenta de destino en un solo mensaje.`)
+        return
+      }
+      await this.db.update(requests).set({ status: 'awaiting_approval', summary: details.slice(0, 1000),
+        updatedAt: new Date(), nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      await this.queue(`client:withdrawal-ok:${active.id}`, message.senderJid, `Recibí los datos para el retiro ${active.code}. La solicitud queda pendiente del administrador. Todavía no se consulta saldo ni se mueve dinero: esta fase es una simulación.`)
+      return
+    }
+
+    if (message.mediaData) {
+      await this.queue(`client:media-unmatched:${message.id}`, message.senderJid, 'Recibí el archivo. Para una recarga, primero indícame que deseas recargar y el monto aproximado.')
+      return
+    }
+    if (active) {
+      await this.queue(`client:pending:${message.id}`, message.senderJid, `Tu solicitud ${active.code} sigue ${active.status === 'collecting' ? 'esperando información' : 'pendiente de revisión'}.`)
+      return
+    }
+    const intent = await this.agent.clientIntent(message.text ?? '')
+    if (intent.kind === 'other') {
+      await this.queue(`client:help:${message.id}`, message.senderJid, await this.agent.helpMessage(message.text ?? ''))
+      return
+    }
+    if (intent.kind === 'withdrawal' && (!validAmount(intent.amount) || intent.amount < 10_001)) {
+      await this.queue(`client:min:${message.id}`, message.senderJid, 'Para solicitar un retiro, indícame un monto desde $10.001. En esta fase todavía no se consulta el saldo de Webgun.')
+      return
+    }
+    const amount = intent.kind === 'registration' ? 5000 : validAmount(intent.amount) ? intent.amount : null
+    const status = intent.kind === 'registration' ? 'awaiting_approval' : 'collecting'
+    const id = randomUUID()
+    const requestCode = code()
+    await this.db.insert(requests).values({ id, code: requestCode, contactJid: message.senderJid,
+      kind: intent.kind, status, requestedAmount: amount, summary: message.text?.slice(0, 1000),
+      nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
+    if (intent.kind === 'registration') {
+      await this.queue(`client:new:${id}`, message.senderJid, `Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. Esperaremos la revisión del administrador. Esta fase es una simulación.`)
+    } else if (intent.kind === 'recharge') {
+      await this.queue(`client:new:${id}`, message.senderJid, `Para la recarga ${requestCode}, envíame una foto o archivo del comprobante de transferencia. El administrador revisará el monto. Esta fase es una simulación; aún no se entregan datos bancarios.`)
+    } else {
+      await this.queue(`client:new:${id}`, message.senderJid, `Para el retiro ${requestCode} por ${money(amount)}, escribe tus datos de cuenta de destino en un solo mensaje. Esta fase es una simulación.`)
+    }
+  }
+
+  private async adminJid(id: string): Promise<string> {
+    const [admin] = await this.db.select({ jid: admins.whatsappJid }).from(admins).where(eq(admins.id, id)).limit(1)
+    if (!admin?.jid) throw new Error('Administrador sin WhatsApp vinculado')
+    return admin.jid
+  }
+
+  private async receiveAdmin(message: Incoming, adminId: string) {
+    let target: Request | undefined
+    const codeMatch = message.text?.match(/\bR[0-9A-F]{8}\b/i)?.[0]?.toUpperCase()
+    if (codeMatch) [target] = await this.db.select().from(requests).where(eq(requests.code, codeMatch)).limit(1)
+    if (!target && message.quotedMessageId) {
+      const [quoted] = await this.db.select({ requestId: outgoingMessages.requestId }).from(outgoingMessages)
+        .where(and(eq(outgoingMessages.remoteMessageId, message.quotedMessageId), eq(outgoingMessages.recipientJid, message.senderJid))).limit(1)
+      if (quoted?.requestId) [target] = await this.db.select().from(requests).where(eq(requests.id, quoted.requestId)).limit(1)
+    }
+    if (!target) {
+      const pending = await this.db.select().from(requests).where(and(eq(requests.assignedAdminId, adminId), eq(requests.status, 'awaiting_approval'))).limit(2)
+      if (pending.length === 1) target = pending[0]
+    }
+    if (!target || target.assignedAdminId !== adminId || target.status !== 'awaiting_approval') {
+      await this.queue(`admin:unmatched:${message.id}`, message.senderJid, 'No pude asociar esa respuesta a una solicitud pendiente asignada a ti. Responde al mensaje de la solicitud o escribe su código, por ejemplo R1234ABCD.')
+      return
+    }
+    const input = message.text?.replace(/\bR[0-9A-F]{8}\b/ig, '').trim() ?? ''
+    const intent = await this.agent.adminIntent(input)
+    if (intent.decision === 'unclear') {
+      await this.queue(`admin:clarify:${message.id}`, message.senderJid, `No pude confirmar tu decisión para ${target.code}. Responde «sí» para aprobar o «rechazo: motivo» para rechazar.`)
+      return
+    }
+    const amount = intent.amount ?? target.requestedAmount
+    if (intent.decision === 'approve' && (!validAmount(amount) || (target.kind === 'withdrawal' && amount !== target.requestedAmount))) {
+      await this.queue(`admin:amount:${message.id}`, message.senderJid, `Necesito un monto válido y claro para aprobar ${target.code}. En retiros no se cambia el monto solicitado.`)
+      return
+    }
+    const nextStatus = intent.decision === 'approve' ? 'approved' : 'rejected'
+    const result = await this.db.transaction(async tx => {
+      const updated = await tx.update(requests).set({ status: nextStatus, approvedAmount: intent.decision === 'approve' ? amount : null,
+        adminReason: intent.decision === 'reject' ? intent.reason.slice(0, 500) : null, nextReminderAt: null, updatedAt: new Date() })
+        .where(and(eq(requests.id, target.id), eq(requests.status, 'awaiting_approval'), eq(requests.assignedAdminId, adminId)))
+      if (updated[0].affectedRows !== 1) return false
+      await tx.insert(auditEvents).values({ adminId, event: intent.decision === 'approve' ? 'request.approved' : 'request.rejected' })
+      return true
+    })
+    await this.queue(`admin:decision:${message.id}`, message.senderJid, result
+      ? `${target.code}: ${intent.decision === 'approve' ? `aprobada por ${money(amount)}` : 'rechazada'}. La operación real no se ejecuta en esta fase.`
+      : `${target.code} ya fue resuelta; no se ejecutó de nuevo.`)
+  }
+
+  private async processIncoming(message: Incoming) {
+    const [admin] = await this.db.select({ id: admins.id }).from(admins).where(eq(admins.whatsappJid, message.senderJid)).limit(1)
+    if (admin) await this.receiveAdmin(message, admin.id)
+    else await this.receiveClient(message)
+  }
+
+  private async claimIncoming(): Promise<Incoming | null> {
+    const now = new Date()
+    const eligible = or(eq(incomingMessages.status, 'pending'), and(eq(incomingMessages.status, 'processing'), lt(incomingMessages.leaseUntil, now)))
+    const [candidate] = await this.db.select().from(incomingMessages).where(eligible).orderBy(asc(incomingMessages.id)).limit(1)
+    if (!candidate) return null
+    const updated = await this.db.update(incomingMessages).set({ status: 'processing', leaseUntil: new Date(Date.now() + 60_000), attempts: candidate.attempts + 1 })
+      .where(and(eq(incomingMessages.id, candidate.id), eligible))
+    return updated[0].affectedRows === 1 ? candidate : null
+  }
+
+  private async processInbox() {
+    for (let i = 0; i < 10; i++) {
+      const message = await this.claimIncoming()
+      if (!message) break
+      try {
+        await this.processIncoming(message)
+        await this.db.update(incomingMessages).set({ status: 'done', leaseUntil: null, mediaData: null }).where(eq(incomingMessages.id, message.id))
+      } catch (error) {
+        await this.db.update(incomingMessages).set({ status: message.attempts >= 4 ? 'failed' : 'processing',
+          leaseUntil: new Date(Date.now() + Math.min(60_000, 5_000 * (message.attempts + 1))) }).where(eq(incomingMessages.id, message.id))
+        throw error
+      }
+    }
+  }
+
+  private async assignAndNotify() {
+    const available = await this.db.select({ id: admins.id, jid: admins.whatsappJid }).from(admins)
+    const connected = available.filter((admin): admin is { id: string; jid: string } => !!admin.jid)
+    if (!connected.length) return
+    const allPending = await this.db.select({ id: requests.id, assignedAdminId: requests.assignedAdminId }).from(requests)
+      .where(eq(requests.status, 'awaiting_approval'))
+    const load = new Map(connected.map(admin => [admin.id, allPending.filter(request => request.assignedAdminId === admin.id).length]))
+    const totals = await this.db.select({ adminId: requests.assignedAdminId, total: sql<number>`count(*)` }).from(requests).groupBy(requests.assignedAdminId)
+    const assignedCount = new Map(totals.map(item => [item.adminId, Number(item.total)]))
+    const unassigned = await this.db.select().from(requests).where(and(eq(requests.status, 'awaiting_approval'), isNull(requests.assignedAdminId))).limit(20)
+    for (const request of unassigned) {
+      const chosen = [...connected].sort((a, b) => (load.get(a.id)! - load.get(b.id)!) ||
+        ((assignedCount.get(a.id) ?? 0) - (assignedCount.get(b.id) ?? 0)) || a.id.localeCompare(b.id))[0]
+      const updated = await this.db.update(requests).set({ assignedAdminId: chosen.id, updatedAt: new Date() })
+        .where(and(eq(requests.id, request.id), isNull(requests.assignedAdminId)))
+      if (updated[0].affectedRows === 1) {
+        load.set(chosen.id, load.get(chosen.id)! + 1)
+        assignedCount.set(chosen.id, (assignedCount.get(chosen.id) ?? 0) + 1)
+      }
+    }
+    const assigned = await this.db.select().from(requests).where(eq(requests.status, 'awaiting_approval')).limit(100)
+    for (const request of assigned) {
+      if (!request.assignedAdminId) continue
+      const jid = await this.adminJid(request.assignedAdminId)
+      await this.queue(`admin:request:${request.id}:${jid}`, jid,
+        `SIMULACIÓN · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\nMonto propuesto: ${money(request.requestedAmount)}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. Puedes decir «sí», cambiar el monto o rechazar con motivo.`, request.id)
+      if (request.kind === 'recharge' && request.hasProof) {
+        await this.db.update(outgoingMessages).set({ recipientJid: jid }).where(eq(outgoingMessages.dedupeKey, `proof:${request.id}`))
+      }
+    }
+  }
+
+  private async finalizeDecisions() {
+    const approved = await this.db.select().from(requests).where(eq(requests.status, 'approved')).limit(100)
+    for (const request of approved) {
+      await this.db.update(requests).set({ status: 'simulated', updatedAt: new Date() }).where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+    }
+    const decided = await this.db.select({ request: requests }).from(requests)
+      .leftJoin(outgoingMessages, eq(outgoingMessages.dedupeKey, sql`concat('client:decision:', ${requests.id})`))
+      .where(and(inArray(requests.status, ['simulated', 'rejected']), isNull(outgoingMessages.id))).limit(100)
+    for (const { request } of decided) {
+      if (request.status === 'simulated') {
+        await this.queue(`client:decision:${request.id}`, request.contactJid,
+          `Tu solicitud ${request.code} fue aprobada por ${money(request.approvedAmount)}. SIMULACIÓN: no se creó cuenta, no se recargó saldo y no se realizó ningún retiro.`, request.id)
+      } else {
+        const reason = await this.agent.rejectionMessage(request.adminReason ?? '')
+        await this.queue(`client:decision:${request.id}`, request.contactJid, `${request.code}: ${reason}`, request.id)
+      }
+    }
+  }
+
+  private async reminders() {
+    const due = await this.db.select().from(requests).where(and(eq(requests.status, 'awaiting_approval'), lte(requests.nextReminderAt, new Date()))).limit(50)
+    for (const request of due) {
+      if (!request.assignedAdminId || !request.nextReminderAt) continue
+      const scheduled = request.nextReminderAt.getTime()
+      const updated = await this.db.update(requests).set({ nextReminderAt: new Date(Date.now() + REMINDER_MS) })
+        .where(and(eq(requests.id, request.id), eq(requests.status, 'awaiting_approval'), eq(requests.nextReminderAt, request.nextReminderAt)))
+      if (updated[0].affectedRows === 1) {
+        await this.queue(`reminder:${request.id}:${scheduled}`, await this.adminJid(request.assignedAdminId),
+          `Recordatorio: la solicitud ${request.code} sigue pendiente de tu decisión.`, request.id)
+      }
+    }
+  }
+
+  private async sendOutbox() {
+    const now = new Date()
+    const eligible = or(eq(outgoingMessages.status, 'pending'), and(eq(outgoingMessages.status, 'sending'), lt(outgoingMessages.leaseUntil, now)))
+    const messages = await this.db.select().from(outgoingMessages).where(and(eligible, lte(outgoingMessages.nextAttemptAt, now), ne(outgoingMessages.recipientJid, 'UNASSIGNED')))
+      .orderBy(asc(outgoingMessages.id)).limit(10)
+    for (const message of messages) {
+      const updated = await this.db.update(outgoingMessages).set({ status: 'sending', leaseUntil: new Date(Date.now() + 60_000), attempts: message.attempts + 1 })
+        .where(and(eq(outgoingMessages.id, message.id), eligible))
+      if (updated[0].affectedRows !== 1) continue
+      try {
+        const remoteMessageId = this.config.whatsappMode === 'mock' ? `mock-${message.id}`
+          : message.mediaData && message.mediaMime
+            ? await this.evolution.sendMedia(message.recipientJid, message.mediaData, message.mediaMime, message.body)
+            : await this.evolution.sendText(message.recipientJid, message.body)
+        await this.db.update(outgoingMessages).set({ status: 'sent', remoteMessageId, sentAt: new Date(), mediaData: null, leaseUntil: null })
+          .where(eq(outgoingMessages.id, message.id))
+      } catch (error) {
+        await this.db.update(outgoingMessages).set({ status: message.attempts >= 4 ? 'failed' : 'pending',
+          nextAttemptAt: new Date(Date.now() + Math.min(300_000, 10_000 * 2 ** message.attempts)), leaseUntil: null })
+          .where(eq(outgoingMessages.id, message.id))
+        throw error
+      }
+    }
+  }
+
+  async tick() {
+    if (this.running) return
+    this.running = true
+    try {
+      await this.processInbox()
+      await this.assignAndNotify()
+      await this.finalizeDecisions()
+      await this.reminders()
+      await this.sendOutbox()
+    } finally { this.running = false }
+  }
+}

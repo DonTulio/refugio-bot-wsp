@@ -1,6 +1,6 @@
 # Entretenimiento Refugio
 
-Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 1 incluye la base ejecutable, migraciones y acceso administrativo. Los flujos de WhatsApp y Webgun se incorporarán en las fases siguientes descritas en [FASES.md](FASES.md).
+Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agrega recepción y envío por Evolution API, solicitudes, asignación de administradores y aprobaciones por WhatsApp. **Todas las operaciones de esta fase son simuladas:** no se accede a Webgun, no se crean cuentas y no se mueve dinero. Las fases siguientes están en [FASES.md](FASES.md).
 
 ## Requisitos locales
 
@@ -14,6 +14,8 @@ Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 1 incl
 3. Ejecutar `npm ci` y `npm run db:migrate`.
 4. Crear el primer administrador con `npm run admin:create -- nombre_usuario`. La contraseña se solicita por terminal y no se muestra.
 5. Ejecutar `npm run dev`. Abrir `http://localhost:5173`. Vite envía `/api` al servidor en `127.0.0.1:3000`.
+
+En el panel, guardar primero el número de WhatsApp del administrador. Con `WHATSAPP_MODE=mock`, usar «Simular mensaje entrante» para probar mensajes de un cliente y respuestas del administrador sin enviar nada por WhatsApp. El comando `npm test` comprueba reglas de interpretación y formato del webhook.
 
 La contraseña local de MySQL del ejemplo es solo para desarrollo. Si se cambia `MYSQL_PASSWORD` en Compose, actualizar también `DATABASE_URL` en `.env`. No versionar `.env` ni credenciales.
 
@@ -31,6 +33,20 @@ Construir con `docker build -t entretenimiento-refugio:phase1 .`. La imagen cont
 
 El primer administrador también puede crearse desde la imagen con `node dist/scripts/create-admin.js nombre_usuario` en una terminal interactiva conectada a la misma base. No pasar su contraseña como argumento ni variable de entorno.
 
+## Evolution API y agente
+
+Evolution API v2.3.7 se ejecuta en Docker con PostgreSQL y Redis propios; el MySQL de esta aplicación permanece separado. Copiar `.env.evolution.example` a `.env.evolution` y reemplazar `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET` con valores aleatorios distintos. Este archivo está ignorado por Git.
+
+Iniciar Evolution con `docker compose --env-file .env.evolution -f compose.evolution.yaml up -d`. El administrador puede abrir `http://localhost:8080/manager`, crear o usar la instancia `refugio` y enlazar el WhatsApp manualmente. El proyecto ya sabe comunicarse con esa instancia; el enlace del número no se automatiza.
+
+Para activar el modo WhatsApp real, ajustar `.env` a `WHATSAPP_MODE=evolution` y `ALLOW_SIMULATION_WHATSAPP=true`. El segundo valor obliga a reconocer que todavía se enviarán **mensajes de simulación**. La aplicación necesita `EVOLUTION_BASE_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE` y `EVOLUTION_WEBHOOK_SECRET`; usando ambos archivos Compose, la clave y el secreto se toman de `.env.evolution`. Antes de enlazar el número, guardar el WhatsApp real del administrador en la web.
+
+La configuración conjunta en Docker se valida y levanta con `docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f compose.evolution.yaml --profile app up -d --build`. Antes del primer arranque de `app`, aplicar migraciones con `docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f compose.evolution.yaml --profile app run --rm app node dist/db/migrate.js`. El webhook por instancia debe usar la URL `http://app:3000/api/webhooks/evolution`, el evento `MESSAGES_UPSERT`, `byEvents=false`, `base64=true` y el encabezado `x-webhook-secret` con el valor de `EVOLUTION_WEBHOOK_SECRET`. Después de compilar, `npm run evolution:webhook` configura este webhook desde el host con los valores de `.env.evolution`. Se puede volver a ejecutar después de reiniciar Evolution.
+
+La clave de OpenAI es una **API key de OpenAI Platform**, distinta del acceso a ChatGPT. Añadir `OPENAI_API_KEY` al entorno del backend para activar el agente. El modelo predeterminado es `gpt-6-luna`, configurable con `OPENAI_MODEL`. Sin clave, el sistema usa interpretación local conservadora para las pruebas. El modelo no recibe herramientas ni puede aprobar operaciones por sí solo.
+
+Los mensajes entrantes se deduplican por instancia e ID. Las respuestas del administrador se asocian por código de solicitud, cita del mensaje o, si solo hay una pendiente asignada, por esa solicitud. Las decisiones se aplican con actualización condicional para evitar duplicar una operación. Las salidas se reintentan; si Evolution confirma un envío y el proceso cae antes de registrar ese resultado, podría repetirse un **mensaje**, aunque no una aprobación. Los comprobantes se guardan temporalmente en MySQL hasta enviarse al administrador y luego se eliminan del registro de mensajes.
+
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
 ## Acceso y datos
@@ -41,4 +57,4 @@ La configuración del pool MySQL limita conexiones y cola de espera; los errores
 
 ## Documentación consultada
 
-La fase 1 verificó con Context7 las guías actuales de Fastify, Drizzle ORM, Vue y Tailwind CSS. Las versiones instaladas quedan fijadas en `package-lock.json`.
+Las fases 1 y 2 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2 y OpenAI API. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`.
