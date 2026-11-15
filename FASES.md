@@ -1,0 +1,58 @@
+# Plan de desarrollo por fases
+
+Cada fase debe terminar con un commit propio, código ejecutable, documentación de arranque, variables de entorno de ejemplo sin secretos, migraciones de base de datos si aplican y verificaciones relevantes. No se incorporarán funciones incompletas al flujo operativo; usar indicadores de activación cuando una integración todavía no esté lista.
+
+Antes de elegir o implementar APIs de frameworks, librerías, SDK y herramientas, consultar su documentación vigente mediante Context7 (`ctx7`): resolver la biblioteca con `library` y luego consultar el concepto concreto con `docs`. Registrar en el commit las versiones y decisiones que afecten al funcionamiento.
+
+## Fase 0: requisitos y diseño
+
+- Consolidar reglas de negocio, estados de solicitudes, roles, manejo de errores y límites de seguridad.
+- Definir arquitectura del monolito TypeScript, web administrativa, MySQL, Evolution API y worker de navegador.
+- Entregable: requisitos, diagramas y decisiones abiertas identificadas. Commit de documentación.
+
+## Fase 1: base ejecutable
+
+- Crear monolito TypeScript, web administrativa en Vue Composition API y Tailwind CSS, ORM y migraciones.
+- Preparar Docker Compose local con MySQL y configuración de desarrollo; definir conexión a MySQL externo para producción.
+- Incorporar autenticación administrativa, configuración por entorno, registros de eventos y arranque comprobable.
+- Entregable: aplicación y base de datos levantables localmente con instrucciones. Commit funcional.
+
+## Fase 2: WhatsApp y solicitudes
+
+- Integrar Evolution API: recepción de mensajes, envío, archivos y correlación de respuestas.
+- Registrar usuarios de WhatsApp, solicitudes, asignaciones, estados y aprobaciones en la base de datos.
+- Implementar mensajes al administrador, aprobación o rechazo en lenguaje natural con validación determinista, recordatorios cada 30 minutos y protección contra duplicados.
+- Entregable: flujo completo de solicitud y decisión usando una operación simulada. Commit funcional.
+
+## Fase 3: registro en Webgun
+
+- Inspeccionar con el usuario el flujo real de Webgun antes de automatizarlo.
+- Implementar worker con sesión aislada por operación, cola, verificación de resultado y manejo de incertidumbre.
+- Crear cuenta con saldo de bienvenida aprobado y entregar credenciales y enlace al cliente.
+- Entregable: registro real comprobable de principio a fin en un entorno autorizado. Commit funcional.
+
+## Fase 4: recargas
+
+- Configurar en la web administrativa los datos de transferencia que informa el bot.
+- Recibir comprobante, enviar solicitud al administrador, confirmar monto aprobado y ejecutar recarga en Webgun.
+- Entregable: recarga real comprobable, con rechazo, reintento seguro y trazabilidad. Commit funcional.
+
+## Fase 5: retiros
+
+- Consultar saldo, aplicar mínimo de 10.001 y permitir solo un retiro pendiente por usuario.
+- Enviar datos de destino al administrador; aceptar su confirmación o comprobante de transferencia y luego descontar en Webgun.
+- Resolver fallos posteriores a la transferencia mediante revisión manual y conciliación.
+- Entregable: retiro real comprobable sin ejecuciones duplicadas. Commit funcional.
+
+## Fase 6: producción y operación
+
+- Contenerizar los componentes propios y configurar Evolution API y MySQL externo.
+- Ajustar límites de recursos, cola, observabilidad, copias de seguridad, recuperación y acceso administrativo.
+- Verificar despliegue y documentar operación, actualización y recuperación.
+- Entregable: despliegue reproducible y guía operativa. Commit de preparación para producción.
+
+## Dependencias por resolver
+
+- Inspección guiada de Webgun para las fases 3 a 5.
+- Instancia y credenciales de prueba de Evolution API para la fase 2.
+- Datos bancarios de recarga, administradores iniciales y entorno de producción antes de activar los flujos correspondientes.
