@@ -1,0 +1,13 @@
+{
+  "version": "7",
+  "dialect": "mysql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "5",
+      "when": 1794776168516,
+      "tag": "0000_complete_ben_parker",
+      "breakpoints": true
+    }
+  ]
+}

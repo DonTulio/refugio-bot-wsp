@@ -12,6 +12,8 @@ Antes de elegir o implementar APIs de frameworks, librerías, SDK y herramientas
 
 ## Fase 1: base ejecutable
 
+Estado: implementada en el repositorio. Los flujos de operaciones y la integración con Evolution API quedan para las fases siguientes.
+
 - Crear monolito TypeScript, web administrativa en Vue Composition API y Tailwind CSS, ORM y migraciones.
 - Preparar Docker Compose local con MySQL y configuración de desarrollo; definir conexión a MySQL externo para producción.
 - Incorporar autenticación administrativa, configuración por entorno, registros de eventos y arranque comprobable.
