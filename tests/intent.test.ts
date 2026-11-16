@@ -42,10 +42,13 @@ test('customer intent extracts only explicit amounts', async () => {
 test('clear intent to play starts registration without relying on the model', async () => {
   const withApiKey = new IntentAgent({ openaiApiKey: 'test-key', openaiModel: 'gpt-6-luna' } as AppConfig)
   assert.equal((await withApiKey.clientIntent('hola quiero jugar')).kind, 'registration')
+  assert.equal((await withApiKey.clientIntent('hola\nquiero jugar')).kind, 'registration')
   assert.equal((await withApiKey.clientIntent('me gustaría empezar a jugar')).kind, 'registration')
   assert.equal((await agent.clientIntent('quiero recargar para jugar')).kind, 'recharge')
   assert.equal((await agent.clientIntent('ya no quiero jugar')).kind, 'other')
   assert.deepEqual(await withApiKey.clientIntent('quiero cargar 14 mil'), { kind: 'recharge', amount: 14000 })
+  assert.deepEqual(await withApiKey.clientIntent('¿Cómo recargo?'), { kind: 'other', amount: null })
+  assert.match(await agent.helpMessage('¿Cuánto saldo tengo?'), /no inicia una recarga/)
 })
 
 test('prompt injection in customer text cannot open a financial request', async () => {

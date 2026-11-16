@@ -1,0 +1,1 @@
+CREATE INDEX `incoming_sender_status_created_idx` ON `incoming_messages` (`sender_jid`,`status`,`created_at`);

@@ -36,6 +36,13 @@
       "when": 1794798851705,
       "tag": "0004_milky_serpent_society",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1794802529030,
+      "tag": "0005_pink_mikhail_rasputin",
+      "breakpoints": true
     }
   ]
 }

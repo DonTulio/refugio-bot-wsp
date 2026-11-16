@@ -67,6 +67,7 @@ export const incomingMessages = mysqlTable('incoming_messages', {
 }, (table) => [
   uniqueIndex('incoming_instance_message_idx').on(table.instance, table.messageId),
   index('incoming_status_lease_idx').on(table.status, table.leaseUntil),
+  index('incoming_sender_status_created_idx').on(table.senderJid, table.status, table.createdAt),
 ])
 
 export const outgoingMessages = mysqlTable('outgoing_messages', {

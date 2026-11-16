@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { and, asc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
@@ -8,10 +8,11 @@ import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
 import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision } from './withdrawal.js'
+import { acceptsInvitation, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, type Incoming } from './conversation.js'
 
 const REMINDER_MS = 30 * 60 * 1000
 type Request = typeof requests.$inferSelect
-type Incoming = typeof incomingMessages.$inferSelect
+class ClaimConflict extends Error {}
 
 export function duplicate(error: unknown): boolean {
   let current = error
@@ -170,7 +171,7 @@ export class FlowService {
       await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       await this.queue(`client:proof-ok:${active.id}`, message.senderJid,
-        `Gracias, recibí el comprobante de la recarga ${active.code} por ${money(amount)}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en WebGun.' : ' Esta fase es una simulación.'}`)
+        `Gracias, recibí el comprobante de la recarga ${active.code} por ${money(amount)}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en tu cuenta.' : ' Esta fase es una simulación.'}`)
       return
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
@@ -182,7 +183,7 @@ export class FlowService {
       await this.db.update(requests).set({ status: 'awaiting_client_confirmation', summary: details.slice(0, 1000),
         updatedAt: new Date() }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       await this.queue(`client:withdrawal-confirm:${active.id}`, message.senderJid,
-        `Confirma los datos de tu retiro ${active.code} por ${money(active.requestedAmount)}:\n${details.slice(0, 1000)}\nSi son correctos, responde «sí ${active.code}». Si hay un error, responde «cancelar ${active.code}» y solicita uno nuevo. Tú eres responsable de que la cuenta de destino sea correcta. Tras confirmar, verificaremos el saldo y descontaremos en WebGun; la transferencia quedará pendiente del administrador.`)
+        `Antes de seguir, confirma tu retiro ${active.code} por ${money(active.requestedAmount)} y la cuenta donde quieres recibirlo:\n${details.slice(0, 1000)}\nSi todo está correcto, responde «sí ${active.code}». Si hay un error, responde «cancelar ${active.code}» y podrás solicitar uno nuevo. Revisa bien los datos: la cuenta de destino es tu responsabilidad. Tras confirmar, verificaremos el saldo y haremos el descuento; la transferencia quedará pendiente del administrador.`)
       return
     }
     if (active?.status === 'awaiting_client_confirmation' && active.kind === 'withdrawal') {
@@ -194,7 +195,7 @@ export class FlowService {
           if (updated[0].affectedRows === 1) await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, active.id))
         })
         await this.queue(`client:withdrawal-cancelled:${active.id}`, message.senderJid,
-          `Cancelé el retiro ${active.code}. No se descontó saldo en WebGun.`)
+          `Listo, cancelé el retiro ${active.code}. No se descontó saldo de tu cuenta.`)
         return
       }
       if (decision !== 'confirm') {
@@ -234,11 +235,32 @@ export class FlowService {
 
     if (active) {
       const stage = active.status === 'collecting' ? 'esperando información'
-        : active.status === 'processing' ? 'en proceso en WebGun' : 'pendiente de revisión'
+        : active.status === 'processing' ? 'en proceso' : 'pendiente de revisión'
       await this.queue(`client:pending:${message.id}`, message.senderJid, `Tu solicitud ${active.code} sigue ${stage}.`)
       return
     }
-    const intent = await this.agent.clientIntent(message.text ?? '')
+    const text = (message.text ?? '').trim()
+    if (greetingOnly(text)) {
+      const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
+      const canRegister = this.registrationIsLive(message.senderJid) || this.config.whatsappMode === 'mock'
+      await this.queue(`client:${linked ? 'welcome-linked' : canRegister ? 'welcome-new' : 'welcome-unavailable'}:${message.id}`,
+        message.senderJid, linked
+          ? `¡Hola de nuevo! 👋 Qué bueno verte en Entretenimiento El Refugio. Tu usuario es ${linked.user}. ¿Te ayudo con una recarga, un retiro o alguna consulta?`
+          : canRegister ? '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. ¿Te gustaría crear tu cuenta para empezar a jugar?'
+            : '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. En este momento no estamos creando cuentas por WhatsApp; escríbenos más adelante y con gusto te ayudamos.')
+      return
+    }
+    let acceptedInvite = false
+    if (acceptsInvitation(text)) {
+      const [last] = await this.db.select({ key: outgoingMessages.dedupeKey, status: outgoingMessages.status,
+        sentAt: outgoingMessages.sentAt }).from(outgoingMessages)
+        .where(eq(outgoingMessages.recipientJid, message.senderJid)).orderBy(desc(outgoingMessages.id)).limit(1)
+      acceptedInvite = !!last && last.status === 'sent' && !!last.sentAt &&
+        last.sentAt.getTime() > Date.now() - 24 * 60 * 60 * 1000 &&
+        (last.key.startsWith('client:welcome-new:') || last.key.startsWith('client:recharge-unlinked:') || last.key.startsWith('client:withdrawal-unlinked:'))
+    }
+    const intent = acceptedInvite ? { kind: 'registration' as const, amount: null } : await this.agent.clientIntent(text)
     if (intent.kind === 'other') {
       await this.queue(`client:help:${message.id}`, message.senderJid, message.mediaData
         ? 'Recibí la imagen, pero no pude identificar qué operación necesitas. Si es una recarga, escribe en el texto de la foto «quiero recargar 14 mil».'
@@ -250,7 +272,7 @@ export class FlowService {
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (linked) {
         await this.queue(`client:linked:${message.id}`, message.senderJid,
-          `Este WhatsApp ya está vinculado a la cuenta Webgun ${linked.user}. Para seguir jugando, dime si quieres hacer una recarga o solicitar un retiro; así te guiaré con esa operación.`)
+          `¡Hola de nuevo! 👋 Ya tienes tu cuenta en Entretenimiento El Refugio. Tu usuario es ${linked.user}. Si quieres seguir jugando, puedo ayudarte a recargar o solicitar un retiro.`)
         return
       }
     }
@@ -264,7 +286,7 @@ export class FlowService {
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (!linked) {
         await this.queue(`client:recharge-unlinked:${message.id}`, message.senderJid,
-          'Aún no encuentro una cuenta WebGun vinculada a este WhatsApp. Para crear una, dime «quiero jugar» y te guiaré con el registro.')
+          'Todavía no veo una cuenta de Entretenimiento El Refugio asociada a este WhatsApp. ¿Te gustaría crear una para empezar?')
         return
       }
       if (!await this.transferInstructions()) {
@@ -289,7 +311,7 @@ export class FlowService {
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (!linked) {
         await this.queue(`client:withdrawal-unlinked:${message.id}`, message.senderJid,
-          'Aún no encuentro una cuenta WebGun vinculada a este WhatsApp. Para crear una, dime «quiero jugar».')
+          'Todavía no veo una cuenta de Entretenimiento El Refugio asociada a este WhatsApp. ¿Te gustaría crear una para empezar?')
         return
       }
       const id = randomUUID(), requestCode = code()
@@ -310,7 +332,7 @@ export class FlowService {
         return
       }
       await this.queue(`client:new:${id}`, message.senderJid,
-        `Recibí la solicitud de retiro ${requestCode} por ${money(amount)} para la cuenta WebGun ${linked.user}. Envíame los datos completos de la cuenta bancaria donde quieres recibir la transferencia. Después te pediré confirmarlos antes de consultar el saldo y descontar.`)
+        `Recibí tu solicitud de retiro ${requestCode} por ${money(amount)} para el usuario ${linked.user}. Envíame los datos completos de la cuenta bancaria donde quieres recibir la transferencia. Después te pediré que confirmes monto y destino antes de verificar el saldo.`)
       return
     }
     const amount = intent.kind === 'registration' ? 5000
@@ -324,7 +346,7 @@ export class FlowService {
       nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
     if (intent.kind === 'registration') {
       await this.queue(`client:new:${id}`, message.senderJid,
-        `¡Hola! Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. El administrador la revisará.${this.registrationIsLive(message.senderJid) ? ' Cuando la cuenta esté lista, te enviaré tus datos de acceso para que los guardes.' : ' Esta fase es una simulación.'}`)
+        `¡Qué bueno que quieras empezar! ✨ Ya envié tu solicitud de cuenta ${requestCode}. Te escribiré apenas esté lista.${this.registrationIsLive(message.senderJid) ? '' : ' Por ahora estamos haciendo una simulación; todavía no se creará la cuenta.'}`)
     } else if (intent.kind === 'recharge') {
       const instructions = await this.transferInstructions()
       const proofReceived = message.mediaData ? await this.storeRechargeProof({ id, code: requestCode, assignedAdminId: null }, message) : false
@@ -384,7 +406,7 @@ export class FlowService {
           return true
         })
         if (resolved) await this.queue(`client:withdrawal-no-debit:${target.id}`, target.contactJid,
-          `Tras revisar WebGun, se confirmó que el retiro ${target.code} no descontó saldo. Puedes solicitar uno nuevo si lo deseas.`, target.id)
+          `Tras revisar tu cuenta, confirmamos que el retiro ${target.code} no descontó saldo. Puedes solicitar uno nuevo si lo deseas.`, target.id)
         await this.queue(`admin:withdrawal-no-debit:${message.id}`, message.senderJid,
           resolved ? `${target.code}: sin descuento confirmado; solicitud cerrada.` : `${target.code}: ya fue resuelta.`)
         return
@@ -406,7 +428,7 @@ export class FlowService {
         .where(and(eq(requests.id, target.id), inArray(requests.status, ['awaiting_payout', 'needs_review']), eq(requests.assignedAdminId, adminId)))
       if (updated[0].affectedRows === 1) {
         await this.queue(`client:payout-problem:${message.id}`, target.contactJid,
-          `El retiro ${target.code} está en revisión por un problema al transferir: ${reason}. El saldo ya fue descontado de WebGun y no se descontará otra vez. Si debes corregir la cuenta, responde «datos: banco, tipo y número de cuenta».`, target.id)
+          `El retiro ${target.code} está en revisión por un problema al transferir: ${reason}. El saldo ya fue descontado de tu cuenta y no se descontará otra vez. Si debes corregir la cuenta, responde «datos: banco, tipo y número de cuenta».`, target.id)
         await this.queue(`admin:payout-problem:${message.id}`, message.senderJid,
           `${target.code}: quedó en revisión. No se devolverá saldo automáticamente ni se hará otro descuento.`, target.id)
       }
@@ -513,26 +535,62 @@ export class FlowService {
     else await this.receiveClient(message)
   }
 
-  private async claimIncoming(): Promise<Incoming | null> {
+  private async claimIncoming(): Promise<Incoming[] | null> {
     const now = new Date()
     const eligible = or(eq(incomingMessages.status, 'pending'), and(eq(incomingMessages.status, 'processing'), lt(incomingMessages.leaseUntil, now)))
-    const [candidate] = await this.db.select().from(incomingMessages).where(eligible).orderBy(asc(incomingMessages.id)).limit(1)
-    if (!candidate) return null
-    const updated = await this.db.update(incomingMessages).set({ status: 'processing', leaseUntil: new Date(Date.now() + 60_000), attempts: candidate.attempts + 1 })
-      .where(and(eq(incomingMessages.id, candidate.id), eligible))
-    return updated[0].affectedRows === 1 ? candidate : null
+    const adminRows = await this.db.select({ jid: admins.whatsappJid }).from(admins)
+    const adminJids = adminRows.map(row => row.jid).filter((jid): jid is string => !!jid)
+    const [adminMessage] = adminJids.length ? await this.db.select().from(incomingMessages)
+      .where(and(eligible, inArray(incomingMessages.senderJid, adminJids))).orderBy(asc(incomingMessages.id)).limit(1) : []
+    let batch: Incoming[] | undefined = adminMessage ? [adminMessage] : undefined
+    if (!batch) {
+      const candidates = await this.db.select().from(incomingMessages).where(eligible).orderBy(asc(incomingMessages.id)).limit(100)
+      const seen = new Set<string>()
+      for (const candidate of candidates) {
+        if (adminJids.includes(candidate.senderJid) || seen.has(candidate.senderJid)) continue
+        seen.add(candidate.senderJid)
+        const active = await this.pendingFor(candidate.senderJid)
+        if (active?.kind === 'withdrawal' && active.status === 'awaiting_client_confirmation') {
+          batch = [candidate]
+          break
+        }
+        const grouped = await this.db.select().from(incomingMessages).where(and(eligible,
+          eq(incomingMessages.senderJid, candidate.senderJid),
+          lte(incomingMessages.createdAt, new Date(candidate.createdAt.getTime() + MAX_WAIT_MS))))
+          .orderBy(asc(incomingMessages.id)).limit(MAX_BATCH_MESSAGES)
+        if (batchReady(grouped, now)) { batch = grouped; break }
+      }
+    }
+    if (!batch?.length) return null
+    try {
+      await this.db.transaction(async tx => {
+        const updated = await tx.update(incomingMessages).set({ status: 'processing', leaseUntil: new Date(Date.now() + 60_000),
+          attempts: sql`${incomingMessages.attempts} + 1` })
+          .where(and(inArray(incomingMessages.id, batch.map(item => item.id)), eligible))
+        if (updated[0].affectedRows !== batch.length) throw new ClaimConflict('Otro proceso tomó los mensajes')
+      })
+    } catch (error) {
+      if (error instanceof ClaimConflict) return null
+      throw error
+    }
+    return batch
   }
 
   private async processInbox() {
     for (let i = 0; i < 10; i++) {
-      const message = await this.claimIncoming()
-      if (!message) break
+      const batch = await this.claimIncoming()
+      if (!batch) break
+      const message = batch.length === 1 ? batch[0] : combineMessages(batch)
+      const ids = batch.map(item => item.id)
       try {
         await this.processIncoming(message)
-        await this.db.update(incomingMessages).set({ status: 'done', leaseUntil: null, mediaData: null }).where(eq(incomingMessages.id, message.id))
+        await this.db.update(incomingMessages).set({ status: 'done', leaseUntil: null, mediaData: null })
+          .where(inArray(incomingMessages.id, ids))
       } catch (error) {
-        await this.db.update(incomingMessages).set({ status: message.attempts >= 4 ? 'failed' : 'processing',
-          leaseUntil: new Date(Date.now() + Math.min(60_000, 5_000 * (message.attempts + 1))) }).where(eq(incomingMessages.id, message.id))
+        const attempts = Math.max(...batch.map(item => item.attempts))
+        await this.db.update(incomingMessages).set({ status: attempts >= 4 ? 'failed' : 'processing',
+          leaseUntil: new Date(Date.now() + Math.min(60_000, 5_000 * (attempts + 1))) })
+          .where(inArray(incomingMessages.id, ids))
         throw error
       }
     }
@@ -594,7 +652,7 @@ export class FlowService {
           return true
         })
         if (queued) await this.queue(`client:withdrawing:${request.id}`, request.contactJid,
-          `Estoy comprobando el saldo del retiro ${request.code}. Te avisaré cuando WebGun confirme el descuento.`, request.id)
+          `Estoy comprobando el saldo de tu retiro ${request.code}. Te avisaré cuando el descuento quede confirmado.`, request.id)
         continue
       }
       if (request.kind === 'withdrawal' && this.config.whatsappMode === 'evolution') {
@@ -635,7 +693,7 @@ export class FlowService {
           return true
         })
         if (queued) await this.queue(`client:recharging:${request.id}`, request.contactJid,
-          `La recarga ${request.code} fue aprobada por ${money(request.approvedAmount)}. Te confirmaré cuando figure aplicada en WebGun.`, request.id)
+          `Tu recarga ${request.code} por ${money(request.approvedAmount)} ya pasó a la etapa final. Te avisaré apenas quede aplicada en tu cuenta.`, request.id)
         continue
       }
       if (request.kind === 'registration' && this.registrationIsLive(request.contactJid)) {
@@ -656,7 +714,7 @@ export class FlowService {
           return true
         })
         if (queued) await this.queue(`client:creating:${request.id}`, request.contactJid,
-          `La solicitud ${request.code} fue aprobada. Estamos creando tu cuenta y te enviaremos los datos cuando confirmemos el resultado.`, request.id)
+          `¡Vamos avanzando! ✨ Estamos preparando tu cuenta ${request.code}. Te enviaré los datos cuando esté lista.`, request.id)
         continue
       }
       await this.db.update(requests).set({ status: 'simulated', updatedAt: new Date() }).where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))

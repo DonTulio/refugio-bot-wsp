@@ -62,7 +62,8 @@ export class EvolutionClient {
   }
 
   async sendText(jid: string, text: string): Promise<string | undefined> {
-    const result = await this.post(`message/sendText/${encodeURIComponent(this.config.evolutionInstance)}`, { number: this.number(jid), text })
+    const delay = Math.min(2200, 900 + Math.round(text.length * 2))
+    const result = await this.post(`message/sendText/${encodeURIComponent(this.config.evolutionInstance)}`, { number: this.number(jid), text, delay })
     return string(object(result.key).id)
   }
 

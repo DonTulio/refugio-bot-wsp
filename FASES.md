@@ -66,6 +66,16 @@ Estado: implementada. Los prompts de intención del cliente, decisión del admin
 - Limitar llamadas al modelo y respuestas durante ráfagas; probar inyecciones de prompt, aprobación ambigua y respuestas de rechazo.
 - Entregable: prompts versionados, controles deterministas, pruebas y guía operativa. Commit funcional.
 
+## Fase 5.2: conversación continua y respuestas naturales
+
+Estado: implementada en código y pruebas locales; pendiente de una prueba de conversación real por WhatsApp antes de activar nuevas operaciones de WebGun. La fase no cambia los modos reales de registro, recarga ni retiro.
+
+- Presentar Entretenimiento El Refugio en el saludo inicial. Invitar a crear una cuenta solo ante un saludo sin intención; «hola quiero jugar» abre la solicitud directamente. Reconocer cuentas vinculadas y solicitudes pendientes sin repetir preguntas.
+- No anunciar un saldo de bienvenida antes de crear y verificar la cuenta. Al finalizar el registro, mostrar como sorpresa el monto real cargado y entregar usuario, contraseña y enlace. Mantener WebGun como nombre interno, fuera de los mensajes al cliente.
+- Reunir hasta ocho mensajes consecutivos del mismo cliente: esperar seis segundos de silencio o, como máximo, veinte segundos desde el primero. Combinar texto, monto y comprobante en una intervención persistida en MySQL. Procesar por separado las respuestas del administrador y la confirmación expresa del retiro.
+- Simular escritura antes de enviar mensajes de texto mediante el parámetro `delay` de Evolution API v2.3.7, entre 900 y 2200 ms. Conservar las validaciones de monto, comprobante, saldo, destino y aprobación existentes.
+- Entregable: conversación contextual, pruebas de agrupación y reconocimiento de intención, documentación operativa y commit funcional.
+
 ## Fase 6: producción y operación
 
 - Contenerizar los componentes propios y configurar Evolution API y MySQL externo.

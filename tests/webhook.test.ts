@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseEvolutionWebhook } from '../src/whatsapp/evolution.js'
+import type { AppConfig } from '../src/config.js'
+import { EvolutionClient, parseEvolutionWebhook } from '../src/whatsapp/evolution.js'
 
 test('Evolution webhook accepts a client message and normalizes a plain number', () => {
   const result = parseEvolutionWebhook({ event: 'messages.upsert', instance: 'refugio', data: {
@@ -36,4 +37,21 @@ test('quoted replies use the contextInfo field supplied by Evolution', () => {
     contextInfo: { stanzaId: 'admin-notice-1' },
   } }, 'refugio')
   assert.equal(result?.quotedMessageId, 'admin-notice-1')
+})
+
+test('outgoing text requests a short typing presence before sending', async () => {
+  const original = globalThis.fetch
+  let sent: { number: string; text: string; delay: number } | undefined
+  globalThis.fetch = async (_url, options) => {
+    sent = JSON.parse(String(options?.body)) as typeof sent
+    return new Response(JSON.stringify({ key: { id: 'sent-1' } }), { status: 201 })
+  }
+  try {
+    const client = new EvolutionClient({ evolutionBaseUrl: 'http://localhost:8080', evolutionApiKey: 'test',
+      evolutionInstance: 'refugio' } as AppConfig)
+    assert.equal(await client.sendText('56912345678@s.whatsapp.net', '¡Hola!'), 'sent-1')
+    assert.equal(sent?.number, '56912345678')
+    assert.equal(sent?.text, '¡Hola!')
+    assert.ok((sent?.delay ?? 0) >= 900 && (sent?.delay ?? 0) <= 2200)
+  } finally { globalThis.fetch = original }
 })

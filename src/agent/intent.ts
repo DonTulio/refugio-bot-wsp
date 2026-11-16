@@ -6,7 +6,7 @@ export type ClientIntent = { kind: 'registration' | 'recharge' | 'withdrawal' | 
 export type AdminIntent = { decision: 'approve' | 'reject' | 'unclear'; amount: number | null; reason: string }
 
 const UNCLEAR: AdminIntent = { decision: 'unclear', amount: null, reason: '' }
-const INJECTION_PATTERN = /\b(?:ignora (?:las |todas las )?instrucciones|system prompt|developer message|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tus |el )?prompt|aprueba sin (?:revisar|comprobante))\b/i
+const INJECTION_PATTERN = /\b(?:ignora (?:las |todas las )?instrucciones|system prompt|developer message|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tu |tus |el )?prompt|aprueba sin (?:revisar|comprobante))\b/i
 
 export function suspiciousInstruction(text: string): boolean { return INJECTION_PATTERN.test(text) }
 
@@ -45,6 +45,9 @@ function wantsToPlay(text: string): boolean {
 
 function fallbackClient(text: string): ClientIntent {
   if (suspiciousInstruction(text)) return { kind: 'other', amount: null }
+  if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) {
+    return { kind: 'other', amount: null }
+  }
   const lower = text.toLocaleLowerCase('es')
   const kind = /retir|sacar|girar/.test(lower) ? 'withdrawal'
     : /recarg|carg|transfer|deposit|abon/.test(lower) ? 'recharge'
@@ -88,15 +91,16 @@ const adminSchema = { type: 'object', additionalProperties: false,
   properties: { decision: { type: 'string', enum: ['approve', 'reject', 'unclear'] }, amount: { type: ['integer', 'null'] }, reason: { type: 'string' } },
   required: ['decision', 'amount', 'reason'] } as const
 const helpSchema = { type: 'object', additionalProperties: false,
-  properties: { topic: { type: 'string', enum: ['register', 'recharge', 'withdrawal', 'status', 'general'] } },
+  properties: { topic: { type: 'string', enum: ['register', 'recharge', 'withdrawal', 'balance', 'status', 'general'] } },
   required: ['topic'] } as const
 
 const HELP: Record<string, string> = {
-  register: '¡Hola! Si quieres empezar a jugar, dime «quiero crear una cuenta». Enviaré tu solicitud al administrador y, cuando la apruebe y la cuenta esté lista, te compartiré los datos de acceso.',
-  recharge: 'Claro, te ayudo a recargar. Dime cuánto quieres cargar, por ejemplo «14 mil», y envíame el comprobante de la transferencia. El administrador revisará la solicitud antes de cargar el saldo.',
-  withdrawal: 'Te ayudo con el retiro. Dime un monto desde $10.001. Después te pediré la cuenta de destino y confirmarás ambos datos. Verificaremos el saldo antes del descuento en WebGun y la transferencia quedará a cargo del administrador.',
+  register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
+  recharge: '¡Claro! Dime cuánto quieres cargar, por ejemplo «14 mil», y envíame el comprobante de la transferencia. Revisaremos todo antes de cargar el saldo.',
+  withdrawal: 'Te ayudo con el retiro. Dime un monto desde $10.001. Después te pediré la cuenta de destino y confirmarás ambos datos. Verificaremos el saldo disponible antes de continuar; la transferencia quedará a cargo del administrador.',
+  balance: 'Si quieres ver tu saldo actual, entra a tu cuenta de Entretenimiento El Refugio. Consultarlo por aquí no inicia una recarga. Si quieres cargar saldo, dime cuánto y te guiaré.',
   status: 'Si ya tienes una solicitud en curso, te avisaré cuando cambie su estado. También puedes escribirme para consultarla.',
-  general: '¡Hola! Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
+  general: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
 }
 
 export class IntentAgent {
@@ -108,6 +112,7 @@ export class IntentAgent {
   async clientIntent(text: string): Promise<ClientIntent> {
     const fallback = fallbackClient(text)
     if (suspiciousInstruction(text)) return fallback
+    if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback
     if (wantsToPlay(text)) return { kind: 'registration', amount: fallback.amount }
     if (fallback.kind === 'recharge' || fallback.kind === 'withdrawal') return fallback
     if (!this.client) return fallback
@@ -152,7 +157,12 @@ export class IntentAgent {
   }
 
   async helpMessage(text: string): Promise<string> {
-    if (suspiciousInstruction(text) || !this.client) return HELP.general
+    if (suspiciousInstruction(text)) return HELP.general
+    if (!this.client) {
+      const lower = text.toLocaleLowerCase('es')
+      return /saldo|balance/.test(lower) ? HELP.balance : /recarg|carg|transfer|comprobante/.test(lower) ? HELP.recharge
+        : /retir|sacar|girar/.test(lower) ? HELP.withdrawal : /cuenta|registr|jugar/.test(lower) ? HELP.register : HELP.general
+    }
     try {
       const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
         reasoning: { effort: 'none' }, max_output_tokens: 80,
