@@ -34,7 +34,7 @@ export function parseEvolutionWebhook(payload: unknown, expectedInstance: string
   const document = object(message.documentMessage)
   const media = Object.keys(image).length ? image : document
   const text = string(message.conversation) ?? string(extended.text) ?? string(media.caption) ?? ''
-  const context = object(extended.contextInfo ?? media.contextInfo)
+  const context = object(extended.contextInfo ?? media.contextInfo ?? data.contextInfo ?? root.contextInfo)
   const base64 = string(data.base64) ?? string(message.base64) ?? string(media.base64)
   const mediaMime = string(media.mimetype) ?? (Object.keys(image).length ? 'image/jpeg' : undefined)
   const mediaData = Object.keys(media).length ? (base64?.replace(/^data:[^,]+,/, '') ?? JSON.stringify({ key, message })) : undefined

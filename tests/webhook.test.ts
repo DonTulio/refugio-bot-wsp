@@ -27,3 +27,12 @@ test('image payload removes data URL prefix before forwarding', () => {
   assert.equal(result?.mediaData, 'dGVzdA==')
   assert.equal(result?.mediaMime, 'image/png')
 })
+
+test('quoted replies use the contextInfo field supplied by Evolution', () => {
+  const result = parseEvolutionWebhook({ event: 'messages.upsert', instance: 'refugio', data: {
+    key: { remoteJid: '56912345678@s.whatsapp.net', fromMe: false, id: 'reply-1' },
+    message: { conversation: 'Ok', messageContextInfo: { threadId: 'thread' } },
+    contextInfo: { stanzaId: 'admin-notice-1' },
+  } }, 'refugio')
+  assert.equal(result?.quotedMessageId, 'admin-notice-1')
+})

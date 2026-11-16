@@ -10,8 +10,14 @@ const REMINDER_MS = 30 * 60 * 1000
 type Request = typeof requests.$inferSelect
 type Incoming = typeof incomingMessages.$inferSelect
 
-function duplicate(error: unknown): boolean {
-  return !!error && typeof error === 'object' && 'code' in error && error.code === 'ER_DUP_ENTRY'
+export function duplicate(error: unknown): boolean {
+  let current = error
+  for (let depth = 0; depth < 4; depth++) {
+    if (!current || typeof current !== 'object') return false
+    if ('code' in current && current.code === 'ER_DUP_ENTRY') return true
+    current = 'cause' in current ? current.cause : null
+  }
+  return false
 }
 function code(): string { return `R${randomBytes(4).toString('hex').toUpperCase()}` }
 function money(amount: number | null): string { return amount === null ? 'sin monto indicado' : `$${amount.toLocaleString('es-CL')}` }

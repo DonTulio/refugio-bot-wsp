@@ -24,6 +24,17 @@ function fallbackAdmin(text: string): AdminIntent {
   return { decision, amount: amountsIn(text)[0] ?? null, reason: decision === 'reject' ? text.slice(0, 500) : '' }
 }
 
+function explicitAdminDecision(text: string): AdminIntent | null {
+  const answer = text.trim().toLocaleLowerCase('es')
+  if (/^(?:s[ií]|ok|okay|apruebo|aprobado|confirmo|autorizo)[.!]*$/.test(answer)) {
+    return { decision: 'approve', amount: null, reason: '' }
+  }
+  if (/^(?:no|rechazo|rechazado|deniego)[.!]*$/.test(answer)) {
+    return { decision: 'reject', amount: null, reason: text.trim() }
+  }
+  return null
+}
+
 const clientSchema = { type: 'object', additionalProperties: false,
   properties: { kind: { type: 'string', enum: ['registration', 'recharge', 'withdrawal', 'other'] }, amount: { type: ['integer', 'null'] } },
   required: ['kind', 'amount'] } as const
@@ -52,6 +63,8 @@ export class IntentAgent {
   }
 
   async adminIntent(text: string): Promise<AdminIntent> {
+    const explicit = explicitAdminDecision(text)
+    if (explicit) return explicit
     const fallback = fallbackAdmin(text)
     if (!this.client) return fallback
     try {

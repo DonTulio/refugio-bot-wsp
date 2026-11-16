@@ -21,7 +21,7 @@ Estado: implementada en el repositorio. Los flujos de operaciones y la integraci
 
 ## Fase 2: WhatsApp y solicitudes
 
-Estado: implementación y simulación local verificadas. Evolution API v2.3.7 inicia en Docker y el webhook por instancia se configuró. La prueba con un WhatsApp real y la clave de OpenAI queda pendiente de vinculación y configuración manual por el usuario.
+Estado: cerrada. Evolution API v2.3.7 quedó conectado a un WhatsApp real y el agente OpenAI configurado. Se verificó de extremo a extremo una solicitud de registro, su asignación al administrador, la aprobación «Ok» y las respuestas enviadas al administrador y al cliente. La operación final fue simulada: no se creó una cuenta en Webgun.
 
 - Integrar Evolution API: recepción de mensajes, envío, archivos y correlación de respuestas.
 - Registrar usuarios de WhatsApp, solicitudes, asignaciones, estados y aprobaciones en la base de datos.
@@ -58,5 +58,4 @@ Estado: implementación y simulación local verificadas. Evolution API v2.3.7 in
 ## Dependencias por resolver
 
 - Inspección guiada de Webgun para las fases 3 a 5.
-- Instancia y credenciales de prueba de Evolution API para la fase 2.
-- Datos bancarios de recarga, administradores iniciales y entorno de producción antes de activar los flujos correspondientes.
+- Datos bancarios de recarga y entorno de producción antes de activar los flujos correspondientes.

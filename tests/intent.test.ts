@@ -7,8 +7,15 @@ const agent = new IntentAgent({ openaiApiKey: undefined, openaiModel: 'gpt-6-lun
 
 test('approval requires an affirmative decision, not a similar prefix', async () => {
   assert.equal((await agent.adminIntent('sí')).decision, 'approve')
+  assert.equal((await agent.adminIntent('Ok')).decision, 'approve')
   assert.equal((await agent.adminIntent('sigue pendiente')).decision, 'unclear')
   assert.equal((await agent.adminIntent('no')).decision, 'reject')
+})
+
+test('short explicit decisions do not depend on the language model', async () => {
+  const withApiKey = new IntentAgent({ openaiApiKey: 'test-key', openaiModel: 'gpt-6-luna' } as AppConfig)
+  assert.equal((await withApiKey.adminIntent('Ok')).decision, 'approve')
+  assert.equal((await withApiKey.adminIntent('rechazo')).decision, 'reject')
 })
 
 test('explicit administrator amount can override the proposed amount', async () => {
