@@ -49,7 +49,7 @@ La clave de OpenAI es una **API key de OpenAI Platform**, distinta del acceso a 
 
 Los mensajes entrantes se deduplican por instancia e ID. Las respuestas del administrador se asocian por código de solicitud, cita del mensaje o, si solo hay una pendiente asignada, por esa solicitud. Las decisiones se aplican con actualización condicional para evitar duplicar una operación. Las salidas se reintentan; si Evolution confirma un envío y el proceso cae antes de registrar ese resultado, podría repetirse un **mensaje**, aunque no una aprobación. Los comprobantes se guardan temporalmente en MySQL hasta enviarse al administrador y luego se eliminan del registro de mensajes.
 
-Las respuestas breves e inequívocas del administrador, como «sí», «Ok» y «rechazo», se interpretan directamente para que no dependan de la disponibilidad o variación del modelo. Las respuestas con observaciones siguen pasando por el agente y por las validaciones de monto y estado.
+Las respuestas breves e inequívocas del administrador, como «sí», «Ok», «rechazo» y «sí, con 10000», se interpretan directamente para que no dependan de la disponibilidad o variación del modelo. Las respuestas con observaciones siguen pasando por el agente y por las validaciones de monto y estado.
 
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 

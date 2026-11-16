@@ -16,6 +16,9 @@ test('short explicit decisions do not depend on the language model', async () =>
   const withApiKey = new IntentAgent({ openaiApiKey: 'test-key', openaiModel: 'gpt-6-luna' } as AppConfig)
   assert.equal((await withApiKey.adminIntent('Ok')).decision, 'approve')
   assert.equal((await withApiKey.adminIntent('rechazo')).decision, 'reject')
+  assert.deepEqual(await withApiKey.adminIntent('Si, con 10000'), { decision: 'approve', amount: 10000, reason: '' })
+  assert.deepEqual(await withApiKey.adminIntent('Sí, con 10.000'), { decision: 'approve', amount: 10000, reason: '' })
+  assert.equal((await withApiKey.adminIntent('Sí, con 0')).decision, 'unclear')
 })
 
 test('explicit administrator amount can override the proposed amount', async () => {

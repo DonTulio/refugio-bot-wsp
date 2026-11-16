@@ -26,6 +26,17 @@ function fallbackAdmin(text: string): AdminIntent {
 
 function explicitAdminDecision(text: string): AdminIntent | null {
   const answer = text.trim().toLocaleLowerCase('es')
+  const approval = '(?:s[ií]|ok|okay|apruebo|aprobado|confirmo|autorizo)'
+  const amountReply = answer.match(new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto(?: de)?|saldo(?: de)?)\\s+\\$?((?:\\d{1,3}(?:[.,]\\d{3})+|\\d{1,15}))[.!]*$`))
+  if (amountReply) {
+    const amount = Number(amountReply[1].replace(/[^\d]/g, ''))
+    return Number.isSafeInteger(amount) && amount > 0
+      ? { decision: 'approve', amount, reason: '' }
+      : { decision: 'unclear', amount: null, reason: '' }
+  }
+  if (new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto|saldo)\\b`).test(answer)) {
+    return { decision: 'unclear', amount: null, reason: '' }
+  }
   if (/^(?:s[ií]|ok|okay|apruebo|aprobado|confirmo|autorizo)[.!]*$/.test(answer)) {
     return { decision: 'approve', amount: null, reason: '' }
   }
