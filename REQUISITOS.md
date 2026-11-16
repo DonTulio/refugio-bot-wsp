@@ -59,10 +59,10 @@ Un administrador humano debe aprobar cada operación por WhatsApp. La aprobació
 
 ## Pendiente de definir
 
-- Mecanismo para asociar cada respuesta natural del administrador y cada comprobante de retiro a una solicitud concreta, y criterios para solicitar aclaración ante mensajes ambiguos.
+- Asociación de comprobantes de retiro a una solicitud concreta y criterios de aclaración para ese flujo.
 - Datos bancarios que se mostrarán al administrador y validaciones mínimas antes de enviar una solicitud de retiro.
-- Cómo se comprueba el éxito de cada operación en Webgun y cómo se concilian resultados inciertos. La inspección práctica de Webgun se realizará cuando el usuario dé instrucciones para esa etapa.
+- Cómo se comprueba el éxito de recargas y retiros en Webgun y cómo se concilian resultados inciertos. Para registros, el worker valida el modal y deja en revisión cualquier resultado dudoso después de intentar «Crear».
 - Fórmula y reglas de desempate para la futura asignación por cantidad de solicitudes y carga.
 - Cuándo se detienen los recordatorios si una solicitud permanece pendiente durante mucho tiempo.
-- Vigencia y manejo seguro del enlace de acceso inmediato y de las credenciales devueltas por Webgun.
+- Vigencia del enlace de acceso inmediato devuelto por Webgun.
 - Entorno de despliegue, límites de recursos, acceso de red al MySQL dedicado y copias de seguridad.

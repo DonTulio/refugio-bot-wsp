@@ -1,6 +1,6 @@
 # Entretenimiento Refugio
 
-Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agregó recepción y envío por Evolution API, solicitudes y aprobaciones por WhatsApp. La fase 3 prepara el registro en Webgun mediante un worker de navegador; el registro real permanece apagado hasta completar su prueba. Recargas y retiros siguen simulados. Las fases están en [FASES.md](FASES.md).
+Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agregó recepción y envío por Evolution API, solicitudes y aprobaciones por WhatsApp. La fase 3 incorpora el registro en Webgun mediante un worker de navegador. El registro real se controla con `WEBGUN_REGISTRATION_MODE`; recargas y retiros siguen simulados. Las fases están en [FASES.md](FASES.md).
 
 ## Requisitos locales
 
@@ -57,7 +57,7 @@ El worker usa Playwright 1.64.1 y Chromium dentro de la imagen oficial `mcr.micr
 
 En `.env` local, configurar `WEBGUN_URL`, `WEBGUN_USERNAME`, `WEBGUN_PASSWORD`, `WEBGUN_ACCESS_ORIGIN` y una clave aleatoria `WEBGUN_MESSAGE_KEY` de al menos 32 caracteres. `.env` no entra en Git ni en el contexto de construcción Docker; Compose pasa las credenciales solo al contenedor del worker. La aplicación recibe únicamente la clave para cifrar y enviar las credenciales del cliente. Conservar esa clave mientras haya mensajes de acceso pendientes de entrega.
 
-Aplicar la migración `0002` antes de usar el worker. El modo predeterminado `WEBGUN_REGISTRATION_MODE=off` mantiene las operaciones simuladas. Para activar registros reales, cambiarlo a `live` y levantar juntos `app` y `webgun-worker` con los perfiles `app` y `webgun`. No activar ese modo hasta completar una prueba real autorizada. La cuenta Webgun queda vinculada de forma única al WhatsApp del cliente; la web administrativa muestra el número de cuenta. El mensaje con contraseña y enlace se guarda cifrado mientras está pendiente y se elimina de la cola tras enviarse.
+Aplicar la migración `0002` antes de usar el worker. El modo predeterminado `WEBGUN_REGISTRATION_MODE=off` mantiene las operaciones simuladas. Para activar registros reales en un entorno autorizado, cambiarlo a `live` y levantar juntos `app` y `webgun-worker` con los perfiles `app` y `webgun`. La cuenta Webgun queda vinculada de forma única al WhatsApp del cliente; la web administrativa muestra el número de cuenta. El mensaje con contraseña y enlace se guarda cifrado mientras está pendiente y se elimina de la cola tras enviarse. Si un envío falla, el administrador puede reintentarlo desde el panel.
 
 ```bash
 docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f compose.evolution.yaml --profile app --profile webgun up -d --build app webgun-worker

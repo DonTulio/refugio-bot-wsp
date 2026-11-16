@@ -30,7 +30,7 @@ Estado: cerrada. Evolution API v2.3.7 quedó conectado a un WhatsApp real y el a
 
 ## Fase 3: registro en Webgun
 
-Estado: implementación preparada y prueba de navegador completada hasta antes de enviar «Crear». Falta una prueba autorizada de registro real, verificar el modal y la entrega de credenciales por WhatsApp antes de cerrar la fase.
+Estado: cerrada. Se verificó de extremo a extremo una solicitud real de registro por WhatsApp: aprobación del administrador por $5.000, creación en Webgun, comprobación del modal, vínculo único del número de cliente con la cuenta y entrega de usuario, contraseña y enlace. El cliente confirmó la recepción completa. Las credenciales se cifraron mientras estuvieron pendientes de envío y se retiraron de la cola al enviarse.
 
 - Inspeccionar con el usuario el flujo real de Webgun antes de automatizarlo.
 - Implementar worker con sesión aislada por operación, cola, verificación de resultado y manejo de incertidumbre.
@@ -59,5 +59,5 @@ Estado: implementación preparada y prueba de navegador completada hasta antes d
 
 ## Dependencias por resolver
 
-- Inspección guiada de Webgun para las fases 3 a 5.
+- Inspección guiada de Webgun para recargas y retiros (fases 4 y 5).
 - Datos bancarios de recarga y entorno de producción antes de activar los flujos correspondientes.
