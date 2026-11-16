@@ -41,6 +41,8 @@ Estado: cerrada. Se verificó de extremo a extremo una solicitud real de registr
 
 Estado: cerrada. La prueba real `R0BF24150` usó el WhatsApp vinculado `56966120184`, comprobante recibido, aprobación administrativa por $14.000 y recarga confirmada por el modal de WebGun. Una consulta posterior de solo lectura confirmó que el saldo pasó de $5.000 a $19.000. La solicitud y el trabajo quedaron `completed`/`done`; los avisos finales a cliente y administrador quedaron enviados por Evolution y el cliente confirmó la recepción. Después de la prueba se apagó `WEBGUN_RECHARGE_MODE` y se detuvo el worker.
 
+Prueba de usabilidad posterior: una foto con el monto escrito en la descripción abrió `R36E1BE77` con comprobante y $12.000 en el mismo mensaje; la aprobación completó el trabajo WebGun y envió ambos avisos. La solicitud `R95D6F25A` por $15.000 quedó rechazada, avisó al cliente y no generó trabajo WebGun. El usuario retiró saldo manualmente después de la recarga aprobada, por lo que la lectura posterior de $5.000 no permite comparar el saldo antes y después de esa segunda recarga. Se volvió a apagar el modo real y se detuvo el worker.
+
 - Configurar en la web administrativa los datos de transferencia que informa el bot.
 - Recibir comprobante, enviar solicitud al administrador, confirmar monto aprobado y ejecutar recarga en Webgun.
 - Entregable: recarga real comprobable, con rechazo, reintento seguro y trazabilidad. Commit funcional.
