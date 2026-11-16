@@ -1,6 +1,6 @@
 # Entretenimiento Refugio
 
-Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agrega recepción y envío por Evolution API, solicitudes, asignación de administradores y aprobaciones por WhatsApp. **Todas las operaciones de esta fase son simuladas:** no se accede a Webgun, no se crean cuentas y no se mueve dinero. Las fases siguientes están en [FASES.md](FASES.md).
+Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agregó recepción y envío por Evolution API, solicitudes y aprobaciones por WhatsApp. La fase 3 prepara el registro en Webgun mediante un worker de navegador; el registro real permanece apagado hasta completar su prueba. Recargas y retiros siguen simulados. Las fases están en [FASES.md](FASES.md).
 
 ## Requisitos locales
 
@@ -51,6 +51,20 @@ Los mensajes entrantes se deduplican por instancia e ID. Las respuestas del admi
 
 Las respuestas breves e inequívocas del administrador, como «sí», «Ok», «rechazo» y «sí, con 10000», se interpretan directamente para que no dependan de la disponibilidad o variación del modelo. Las respuestas con observaciones siguen pasando por el agente y por las validaciones de monto y estado.
 
+## Registro Webgun (fase 3)
+
+El worker usa Playwright 1.64.1 y Chromium dentro de la imagen oficial `mcr.microsoft.com/playwright:v1.64.1-noble`. El formulario de creación se encuentra dentro del iframe WebGun y solo solicita el monto. Tras pulsar «Crear», el worker comprueba que el modal muestre usuario numérico, contraseña, monto exacto y un enlace HTTPS bajo `WEBGUN_ACCESS_ORIGIN`. Abre una sesión nueva para cada operación y cierra el navegador al terminar.
+
+En `.env` local, configurar `WEBGUN_URL`, `WEBGUN_USERNAME`, `WEBGUN_PASSWORD`, `WEBGUN_ACCESS_ORIGIN` y una clave aleatoria `WEBGUN_MESSAGE_KEY` de al menos 32 caracteres. `.env` no entra en Git ni en el contexto de construcción Docker; Compose pasa las credenciales solo al contenedor del worker. La aplicación recibe únicamente la clave para cifrar y enviar las credenciales del cliente. Conservar esa clave mientras haya mensajes de acceso pendientes de entrega.
+
+Aplicar la migración `0002` antes de usar el worker. El modo predeterminado `WEBGUN_REGISTRATION_MODE=off` mantiene las operaciones simuladas. Para activar registros reales, cambiarlo a `live` y levantar juntos `app` y `webgun-worker` con los perfiles `app` y `webgun`. No activar ese modo hasta completar una prueba real autorizada. La cuenta Webgun queda vinculada de forma única al WhatsApp del cliente; la web administrativa muestra el número de cuenta. El mensaje con contraseña y enlace se guarda cifrado mientras está pendiente y se elimina de la cola tras enviarse.
+
+```bash
+docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f compose.evolution.yaml --profile app --profile webgun up -d --build app webgun-worker
+```
+
+Los trabajos se procesan de uno en uno. Si el navegador falla antes del envío del formulario, el worker puede reintentar. Desde que se intenta pulsar «Crear», cualquier resultado incierto pasa a `needs_review` y se avisa al administrador; no se genera otra cuenta automáticamente.
+
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
 ## Acceso y datos
@@ -61,4 +75,4 @@ La configuración del pool MySQL limita conexiones y cola de espera; los errores
 
 ## Documentación consultada
 
-Las fases 1 y 2 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2 y OpenAI API. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`.
+Las fases 1 a 3 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2, OpenAI API y Playwright. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`; Playwright y la imagen del worker usan la misma versión.

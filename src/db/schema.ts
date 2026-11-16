@@ -34,7 +34,7 @@ export const requests = mysqlTable('requests', {
   code: varchar('code', { length: 12 }).notNull().unique(),
   contactJid: varchar('contact_jid', { length: 100 }).notNull().references(() => contacts.jid),
   kind: mysqlEnum('kind', ['registration', 'recharge', 'withdrawal']).notNull(),
-  status: mysqlEnum('status', ['collecting', 'awaiting_approval', 'approved', 'rejected', 'simulated', 'needs_review']).notNull(),
+  status: mysqlEnum('status', ['collecting', 'awaiting_approval', 'approved', 'processing', 'completed', 'rejected', 'simulated', 'needs_review']).notNull(),
   requestedAmount: bigint('requested_amount', { mode: 'number' }),
   approvedAmount: bigint('approved_amount', { mode: 'number' }),
   summary: text('summary'),
@@ -74,6 +74,7 @@ export const outgoingMessages = mysqlTable('outgoing_messages', {
   requestId: varchar('request_id', { length: 36 }).references(() => requests.id),
   recipientJid: varchar('recipient_jid', { length: 100 }).notNull(),
   body: text('body').notNull(),
+  encryptedBody: longtext('encrypted_body'),
   mediaData: longtext('media_data'),
   mediaMime: varchar('media_mime', { length: 100 }),
   remoteMessageId: varchar('remote_message_id', { length: 160 }),
@@ -84,3 +85,21 @@ export const outgoingMessages = mysqlTable('outgoing_messages', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
   sentAt: timestamp('sent_at'),
 }, (table) => [index('outgoing_status_next_idx').on(table.status, table.nextAttemptAt)])
+
+export const webgunAccounts = mysqlTable('webgun_accounts', {
+  contactJid: varchar('contact_jid', { length: 100 }).primaryKey().references(() => contacts.jid),
+  webgunUser: varchar('webgun_user', { length: 20 }).notNull().unique(),
+  requestId: varchar('request_id', { length: 36 }).notNull().unique().references(() => requests.id),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+})
+
+export const webgunJobs = mysqlTable('webgun_jobs', {
+  requestId: varchar('request_id', { length: 36 }).primaryKey().references(() => requests.id),
+  status: mysqlEnum('status', ['pending', 'preparing', 'submitting', 'done', 'needs_review']).notNull().default('pending'),
+  attempts: int('attempts').notNull().default(0),
+  nextAttemptAt: timestamp('next_attempt_at').notNull().defaultNow(),
+  leaseUntil: timestamp('lease_until'),
+  errorCode: varchar('error_code', { length: 80 }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+}, (table) => [index('webgun_jobs_status_next_idx').on(table.status, table.nextAttemptAt)])

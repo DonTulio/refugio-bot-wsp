@@ -22,8 +22,32 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
       INITIAL_ADMIN_WHATSAPP: ${INITIAL_ADMIN_WHATSAPP:-}
+      WEBGUN_REGISTRATION_MODE: ${WEBGUN_REGISTRATION_MODE:-off}
+      WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
     ports:
       - "127.0.0.1:3000:3000"
+  webgun-worker:
+    profiles: [webgun]
+    build:
+      context: .
+      dockerfile: Dockerfile.webgun
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 3m
+    shm_size: 1gb
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: mysql://refugio:${MYSQL_PASSWORD:-local-only-change-me}@mysql:3306/refugio
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      WEBGUN_REGISTRATION_MODE: live
+      WEBGUN_URL: ${WEBGUN_URL:-}
+      WEBGUN_USERNAME: ${WEBGUN_USERNAME:-}
+      WEBGUN_PASSWORD: ${WEBGUN_PASSWORD:-}
+      WEBGUN_ACCESS_ORIGIN: ${WEBGUN_ACCESS_ORIGIN:-https://refugionline.com}
+      WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
   mysql:
     image: mysql:8.4
     restart: unless-stopped

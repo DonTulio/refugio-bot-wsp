@@ -15,6 +15,13 @@
       "when": 1794777626796,
       "tag": "0001_fast_harpoon",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1794791150824,
+      "tag": "0002_little_crusher_hogan",
+      "breakpoints": true
     }
   ]
 }

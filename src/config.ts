@@ -15,6 +15,20 @@ export function loadConfig() {
   }
   const whatsappMode = process.env.WHATSAPP_MODE ?? 'mock'
   if (whatsappMode !== 'mock' && whatsappMode !== 'evolution') throw new Error('WHATSAPP_MODE inválido')
+  const webgunRegistrationMode = process.env.WEBGUN_REGISTRATION_MODE ?? 'off'
+  if (webgunRegistrationMode !== 'off' && webgunRegistrationMode !== 'live') throw new Error('WEBGUN_REGISTRATION_MODE inválido')
+  const webgunMessageKey = process.env.WEBGUN_MESSAGE_KEY
+  if (webgunRegistrationMode === 'live' && (!webgunMessageKey || webgunMessageKey.length < 32 ||
+      webgunMessageKey.startsWith('replace-with-'))) {
+    throw new Error('WEBGUN_MESSAGE_KEY debe tener al menos 32 caracteres para activar el registro real')
+  }
+  const webgunAccessOrigin = process.env.WEBGUN_ACCESS_ORIGIN ?? 'https://refugionline.com'
+  if (webgunRegistrationMode === 'live') {
+    const accessUrl = new URL(webgunAccessOrigin)
+    if (accessUrl.protocol !== 'https:' || accessUrl.href !== `${accessUrl.origin}/`) {
+      throw new Error('WEBGUN_ACCESS_ORIGIN debe ser un origen HTTPS sin ruta')
+    }
+  }
   const evolutionWebhookSecret = process.env.EVOLUTION_WEBHOOK_SECRET
   if (whatsappMode === 'evolution') {
     for (const name of ['EVOLUTION_BASE_URL', 'EVOLUTION_API_KEY', 'EVOLUTION_INSTANCE']) required(name)
@@ -38,6 +52,9 @@ export function loadConfig() {
     evolutionWebhookSecret,
     openaiApiKey: process.env.OPENAI_API_KEY,
     openaiModel: process.env.OPENAI_MODEL ?? 'gpt-6-luna',
+    webgunRegistrationMode,
+    webgunAccessOrigin,
+    webgunMessageKey,
   }
 }
 

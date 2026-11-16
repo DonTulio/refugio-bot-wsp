@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import { and, desc, eq, gt, inArray } from 'drizzle-orm'
-import { admins, adminSessions, auditEvents, contacts, outgoingMessages, requests } from '../db/schema.js'
+import { admins, adminSessions, auditEvents, contacts, outgoingMessages, requests, webgunAccounts } from '../db/schema.js'
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
 import { FlowService } from '../flow/service.js'
 import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
@@ -157,10 +157,25 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     return { messages: rows }
   })
 
+  app.post<{ Params: { id: string } }>('/api/admin/messages/:id/retry', async (request, reply) => {
+    const admin = await adminAccess(request, reply, true)
+    if (!admin) return
+    const id = Number(request.params.id)
+    if (!Number.isSafeInteger(id) || id < 1) return reply.code(400).send({ error: 'Mensaje inválido' })
+    const updated = await db.update(outgoingMessages).set({ status: 'pending', attempts: 0,
+      nextAttemptAt: new Date(), leaseUntil: null })
+      .where(and(eq(outgoingMessages.id, id), eq(outgoingMessages.status, 'failed')))
+    if (updated[0].affectedRows !== 1) return reply.code(409).send({ error: 'El mensaje no está pendiente de reintento' })
+    await db.insert(auditEvents).values({ adminId: admin.id, event: 'message.retry' })
+    return { ok: true }
+  })
+
   app.get('/api/admin/contacts', async (request, reply) => {
     if (!await adminAccess(request, reply)) return
     const rows = await db.select({ jid: contacts.jid, name: contacts.name, createdAt: contacts.createdAt,
-      lastMessageAt: contacts.lastMessageAt }).from(contacts).orderBy(desc(contacts.lastMessageAt)).limit(100)
+      lastMessageAt: contacts.lastMessageAt, webgunUser: webgunAccounts.webgunUser })
+      .from(contacts).leftJoin(webgunAccounts, eq(webgunAccounts.contactJid, contacts.jid))
+      .orderBy(desc(contacts.lastMessageAt)).limit(100)
     return { contacts: rows }
   })
 
@@ -189,7 +204,8 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const admin = await adminAccess(request, reply)
     if (!admin) return
     const [record] = await db.select({ username: admins.username, whatsappJid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
-    return { ...record, whatsappMode: config.whatsappMode, agentEnabled: !!config.openaiApiKey, model: config.openaiModel }
+    return { ...record, whatsappMode: config.whatsappMode, webgunRegistrationMode: config.webgunRegistrationMode,
+      agentEnabled: !!config.openaiApiKey, model: config.openaiModel }
   })
 
   app.post<{ Body: { sender: string; text: string; mediaData?: string; mediaMime?: string; quotedMessageId?: string } }>('/api/admin/simulate', {
