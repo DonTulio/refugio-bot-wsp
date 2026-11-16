@@ -39,7 +39,7 @@ Estado: cerrada. Se verificó de extremo a extremo una solicitud real de registr
 
 ## Fase 4: recargas
 
-Estado: implementación preparada, sin prueba de recarga real. El modo de ejecución permanece apagado. Falta guardar los datos de transferencia en la web administrativa y comprobar una transferencia con comprobante y aprobación por WhatsApp antes de cerrar la fase.
+Estado: cerrada. La prueba real `R0BF24150` usó el WhatsApp vinculado `56966120184`, comprobante recibido, aprobación administrativa por $14.000 y recarga confirmada por el modal de WebGun. Una consulta posterior de solo lectura confirmó que el saldo pasó de $5.000 a $19.000. La solicitud y el trabajo quedaron `completed`/`done`; los avisos finales a cliente y administrador quedaron enviados por Evolution y el cliente confirmó la recepción. Después de la prueba se apagó `WEBGUN_RECHARGE_MODE` y se detuvo el worker.
 
 - Configurar en la web administrativa los datos de transferencia que informa el bot.
 - Recibir comprobante, enviar solicitud al administrador, confirmar monto aprobado y ejecutar recarga en Webgun.
@@ -62,4 +62,4 @@ Estado: implementación preparada, sin prueba de recarga real. El modo de ejecuc
 ## Dependencias por resolver
 
 - Inspección guiada de Webgun para retiros (fase 5).
-- Datos bancarios de recarga y entorno de producción antes de activar los flujos correspondientes.
+- Entorno de producción antes de activar los flujos correspondientes de forma permanente.

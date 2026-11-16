@@ -69,13 +69,13 @@ docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f comp
 
 Los trabajos se procesan de uno en uno. Si el navegador falla antes del envío del formulario, el worker puede reintentar. Desde que se intenta pulsar «Crear», cualquier resultado incierto pasa a `needs_review` y se avisa al administrador; no se genera otra cuenta automáticamente.
 
-## Recargas WebGun (fase 4, preparada)
+## Recargas WebGun (fase 4)
 
 Aplicar la migración `0003` antes de arrancar la versión nueva. En la web administrativa, guardar el texto de transferencia que recibirá el cliente (titular, RUT, banco, tipo y número de cuenta). Mientras esté vacío, el bot no abre recargas. El flujo requiere que el WhatsApp ya tenga una cuenta WebGun vinculada, monto y comprobante JPG, PNG, WebP o PDF. El comprobante se envía al administrador, quien verifica la transferencia y aprueba, rechaza o cambia el monto por WhatsApp.
 
 `WEBGUN_RECHARGE_MODE=off` es el valor predeterminado. En Evolution, con este valor el bot no entrega datos bancarios ni abre solicitudes de recarga. Para una prueba autorizada, configurar `WEBGUN_RECHARGE_ALLOWLIST` con el número del cliente y activar `WEBGUN_RECHARGE_MODE=live` tanto en `app` como en `webgun-worker`. El worker abre una sesión nueva, busca el usuario vinculado en el formulario de recarga, lee el saldo mostrado, escribe el monto aprobado y envía el formulario. Solo confirma al cliente si el modal devuelve el mismo usuario y monto. Si el resultado tras el envío no puede verificarse, marca `needs_review` y exige revisión manual antes de cualquier reintento. Apagar el modo y detener el worker después de la prueba.
 
-La ejecución real de esta fase sigue pendiente de una transferencia de prueba con comprobante y aprobación del administrador. No se debe activar `live` sin esos datos.
+La fase se verificó con una recarga real de prueba por $14.000: comprobante, aprobación, modal de WebGun, saldo de $5.000 a $19.000 y avisos por WhatsApp recibidos. Al terminar se apagó el modo real y se detuvo el worker. Para nuevas pruebas, activar `live` solo para el WhatsApp seleccionado y confirmar la transferencia antes de aprobar.
 
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
