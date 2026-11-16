@@ -49,7 +49,7 @@ Prueba de usabilidad posterior: una foto con el monto escrito en la descripción
 
 ## Fase 5: retiros
 
-Estado: implementación preparada, con ejecución real desactivada. WebGun mostró en lectura de prueba que el saldo aparece después de ingresar el usuario. El adaptador rechazó un retiro de $10.001 al ver $5.000 disponibles, antes de abrir la confirmación; no se pulsó «Retirar» ni «Confirmar». Falta una prueba autorizada de descuento real, transferencia bancaria del administrador y aviso final antes de cerrar esta fase.
+Estado: cerrada. Primero se recargó $11.000 por WhatsApp en la cuenta vinculada a `56966120184`, dejando $16.000 verificados en WebGun. El cliente solicitó el retiro `R1A95FAD6` por $11.000, entregó su cuenta de destino y confirmó ambos datos. WebGun descontó $11.000; solo entonces se asignó al administrador la transferencia. El administrador confirmó el pago con comprobante, y el cliente confirmó que recibió mensaje final y archivo. El saldo posterior leído en WebGun fue $5.000, el bloqueo de retiros quedó liberado, y se apagó el modo real con el worker detenido. Antes de esta prueba, el adaptador había detenido un retiro de $10.001 por saldo insuficiente sin pulsar «Retirar» ni «Confirmar».
 
 - Consultar saldo, aplicar mínimo de 10.001 y permitir solo un retiro pendiente por usuario.
 - Solicitar al cliente los datos de destino y confirmación expresa del monto y cuenta.

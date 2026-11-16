@@ -79,13 +79,15 @@ La fase se verificó con una recarga real de prueba por $14.000: comprobante, ap
 
 El cliente puede iniciar una recarga con la foto del comprobante y un texto como «quiero cargar 14 mil» en el mismo mensaje. También se reconocen «14.000», «14 lucas», «14k» y la errata frecuente «14 mio». Si llega la foto sin monto, se conserva y se pide solo el monto; si llega el monto sin foto, se pide solo el comprobante. En ningún caso se ejecuta WebGun sin aprobación del administrador.
 
-## Retiros WebGun (fase 5, preparada)
+## Retiros WebGun (fase 5)
 
 Aplicar la migración `0004` antes de usar esta versión. `WEBGUN_WITHDRAWAL_MODE=off` mantiene desactivados los retiros reales por WhatsApp. Para una prueba autorizada, definir `WEBGUN_WITHDRAWAL_ALLOWLIST` con el WhatsApp del cliente y activar el modo `live` en app y worker. La solicitud requiere una cuenta WebGun vinculada, un monto desde $10.001 y datos bancarios de destino. El bot muestra al cliente el monto y los datos que entregó y exige su confirmación expresa antes de consultar y descontar. Una restricción única en MySQL impide un segundo retiro pendiente para ese WhatsApp.
 
 El worker abre una sesión nueva, consulta el balance mostrado por WebGun y cancela el proceso con aviso de saldo insuficiente si no alcanza. En caso contrario, comprueba el monto del modal «Confirmar retiro», pulsa «Confirmar» una sola vez y verifica usuario y monto en el modal final. **Solo después del descuento confirmado** se asigna al administrador la transferencia bancaria, con los datos confirmados por el cliente. El administrador responde por WhatsApp «transferido» o envía un comprobante; entonces se avisa al cliente y se libera su bloqueo de retiros. Si informa un problema, la solicitud queda en revisión, sin devolución automática ni nuevo descuento. Los datos corregidos del cliente se entregan al administrador para resolverla manualmente.
 
-Un resultado incierto después de pulsar «Confirmar» permanece en revisión y no se reintenta automáticamente. Tras comprobar manualmente WebGun, el administrador responde con el código «descuento confirmado» para continuar con la transferencia o «sin descuento» para cerrar sin pago y liberar otra solicitud. Estas respuestas no vuelven a usar el formulario. Esta fase aún no tiene una prueba de retiro real de extremo a extremo; el modo debe continuar apagado hasta realizarla.
+Un resultado incierto después de pulsar «Confirmar» permanece en revisión y no se reintenta automáticamente. Tras comprobar manualmente WebGun, el administrador responde con el código «descuento confirmado» para continuar con la transferencia o «sin descuento» para cerrar sin pago y liberar otra solicitud. Estas respuestas no vuelven a usar el formulario.
+
+La fase se verificó con un retiro real de $11.000: el saldo pasó de $16.000 a $5.000, el administrador transfirió después del descuento y envió su comprobante, y el cliente confirmó la recepción del mensaje y archivo. Tras la prueba se volvió a `WEBGUN_WITHDRAWAL_MODE=off` y se detuvo el worker.
 
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
