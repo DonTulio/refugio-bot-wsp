@@ -3,7 +3,7 @@ import { createDatabase } from '../db/client.js'
 import { WebgunWorker } from './worker.js'
 
 const config = loadConfig()
-if (config.webgunRegistrationMode !== 'live' && config.webgunRechargeMode !== 'live') {
+if (config.webgunRegistrationMode !== 'live' && config.webgunRechargeMode !== 'live' && config.webgunWithdrawalMode !== 'live') {
   throw new Error('Worker Webgun requiere al menos una operación real habilitada')
 }
 const url = process.env.WEBGUN_URL

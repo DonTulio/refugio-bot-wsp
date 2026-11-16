@@ -29,6 +29,13 @@
       "when": 1794794183995,
       "tag": "0003_redundant_korath",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1794798851705,
+      "tag": "0004_milky_serpent_society",
+      "breakpoints": true
     }
   ]
 }

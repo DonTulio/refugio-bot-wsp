@@ -20,6 +20,8 @@ export function loadConfig() {
   if (webgunRegistrationMode !== 'off' && webgunRegistrationMode !== 'live') throw new Error('WEBGUN_REGISTRATION_MODE inválido')
   const webgunRechargeMode = process.env.WEBGUN_RECHARGE_MODE ?? 'off'
   if (webgunRechargeMode !== 'off' && webgunRechargeMode !== 'live') throw new Error('WEBGUN_RECHARGE_MODE inválido')
+  const webgunWithdrawalMode = process.env.WEBGUN_WITHDRAWAL_MODE ?? 'off'
+  if (webgunWithdrawalMode !== 'off' && webgunWithdrawalMode !== 'live') throw new Error('WEBGUN_WITHDRAWAL_MODE inválido')
   const webgunMessageKey = process.env.WEBGUN_MESSAGE_KEY
   if (webgunRegistrationMode === 'live' && (!webgunMessageKey || webgunMessageKey.length < 32 ||
       webgunMessageKey.startsWith('replace-with-'))) {
@@ -57,10 +59,12 @@ export function loadConfig() {
     openaiModel: process.env.OPENAI_MODEL ?? 'gpt-6-luna',
     webgunRegistrationMode,
     webgunRechargeMode,
+    webgunWithdrawalMode,
     webgunAccessOrigin,
     webgunMessageKey,
     webgunRegistrationAllowlist: parseOperationAllowlist(process.env.WEBGUN_REGISTRATION_ALLOWLIST, 'WEBGUN_REGISTRATION_ALLOWLIST'),
     webgunRechargeAllowlist: parseOperationAllowlist(process.env.WEBGUN_RECHARGE_ALLOWLIST, 'WEBGUN_RECHARGE_ALLOWLIST'),
+    webgunWithdrawalAllowlist: parseOperationAllowlist(process.env.WEBGUN_WITHDRAWAL_ALLOWLIST, 'WEBGUN_WITHDRAWAL_ALLOWLIST'),
   }
 }
 

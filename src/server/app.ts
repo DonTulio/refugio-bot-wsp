@@ -227,6 +227,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     return { ...record, whatsappMode: config.whatsappMode, webgunRegistrationMode: config.webgunRegistrationMode,
       webgunRegistrationRestricted: config.webgunRegistrationAllowlist.length > 0,
       webgunRechargeMode: config.webgunRechargeMode, webgunRechargeRestricted: config.webgunRechargeAllowlist.length > 0,
+      webgunWithdrawalMode: config.webgunWithdrawalMode, webgunWithdrawalRestricted: config.webgunWithdrawalAllowlist.length > 0,
       agentEnabled: !!config.openaiApiKey, model: config.openaiModel }
   })
 

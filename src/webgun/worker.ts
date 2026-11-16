@@ -1,9 +1,10 @@
-import { and, asc, eq, inArray, lt, lte, or } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNotNull, lt, lte, or } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, outgoingMessages, requests, webgunAccounts, webgunJobs } from '../db/schema.js'
+import { admins, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { seal } from '../security/sealed.js'
-import { createWebgunAccount, rechargeWebgunAccount, type RegistrationResult, type RechargeResult } from './browser.js'
+import { allowedWithdrawalAmount } from '../flow/withdrawal.js'
+import { createWebgunAccount, rechargeWebgunAccount, withdrawWebgunFunds, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
 import { operationAllowed } from './scope.js'
 
 type Job = typeof webgunJobs.$inferSelect
@@ -27,13 +28,17 @@ export class WebgunWorker {
         .where(and(eq(requests.id, requestId), eq(requests.status, 'processing')))
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-review:${requestId}`,
         requestId, recipientJid: request.contactJid,
-        body: `${request.kind === 'recharge' ? 'La recarga' : 'La creación de tu cuenta'} para ${request.code} necesita una revisión adicional. Te avisaremos cuando confirmemos el resultado.` })
-      if (request.assignedAdminId) {
-        const [admin] = await tx.select({ jid: admins.whatsappJid }).from(admins)
-          .where(eq(admins.id, request.assignedAdminId)).limit(1)
-        if (admin?.jid) await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-review:${requestId}`,
+        body: `${request.kind === 'withdrawal' ? 'El descuento del retiro' : request.kind === 'recharge' ? 'La recarga' : 'La creación de tu cuenta'} para ${request.code} necesita una revisión adicional. Te avisaremos cuando confirmemos el resultado.` })
+      const [admin] = request.assignedAdminId
+        ? await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(eq(admins.id, request.assignedAdminId)).limit(1)
+        : await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(isNotNull(admins.whatsappJid)).limit(1)
+      if (admin?.jid) {
+        if (!request.assignedAdminId) await tx.update(requests).set({ assignedAdminId: admin.id }).where(eq(requests.id, requestId))
+        await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-review:${requestId}`,
           requestId, recipientJid: admin.jid,
-          body: `${request.code}: resultado de ${request.kind === 'recharge' ? 'recarga' : 'creación'} en WebGun sin confirmar (${errorCode}). Revisa manualmente antes de intentar otra vez.` })
+          body: request.kind === 'withdrawal'
+            ? `${request.code}: resultado del descuento en WebGun sin confirmar (${errorCode}). Consulta manualmente el saldo y responde con el código «descuento confirmado» o «sin descuento». No reintentes el formulario.`
+            : `${request.code}: resultado de ${request.kind === 'recharge' ? 'recarga' : 'creación'} en WebGun sin confirmar (${errorCode}). Revisa manualmente antes de intentar otra vez.` })
       }
     })
   }
@@ -94,13 +99,44 @@ export class WebgunWorker {
     })
   }
 
+  private async completeWithdrawal(request: Request, result: WithdrawalResult): Promise<void> {
+    await this.db.transaction(async tx => {
+      const jobUpdated = await tx.update(webgunJobs).set({ status: 'done', leaseUntil: null, errorCode: null,
+        updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, request.id), eq(webgunJobs.status, 'submitting')))
+      if (jobUpdated[0].affectedRows !== 1) throw new Error('Estado del trabajo WebGun cambió durante el retiro')
+      const requestUpdated = await tx.update(requests).set({ status: 'awaiting_payout',
+        nextReminderAt: new Date(Date.now() + 30 * 60_000), updatedAt: new Date() })
+        .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
+      if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante el retiro')
+      await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-withdrawn:${request.id}`, requestId: request.id,
+        recipientJid: request.contactJid,
+        body: `El retiro ${request.code} por $${result.amount.toLocaleString('es-CL')} fue descontado de WebGun. La transferencia a tu cuenta está pendiente; te avisaré cuando el administrador la confirme.` })
+    })
+  }
+
+  private async rejectInsufficient(request: Request): Promise<void> {
+    await this.db.transaction(async tx => {
+      const jobUpdated = await tx.update(webgunJobs).set({ status: 'done', errorCode: 'INSUFFICIENT_FUNDS',
+        leaseUntil: null, updatedAt: new Date() })
+        .where(and(eq(webgunJobs.requestId, request.id), eq(webgunJobs.status, 'preparing')))
+      if (jobUpdated[0].affectedRows !== 1) return
+      await tx.update(requests).set({ status: 'insufficient_funds', updatedAt: new Date() })
+        .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
+      await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, request.id))
+      await tx.insert(outgoingMessages).values({ dedupeKey: `client:withdrawal-insufficient:${request.id}`,
+        requestId: request.id, recipientJid: request.contactJid,
+        body: `No pude continuar con el retiro ${request.code} por $${request.approvedAmount?.toLocaleString('es-CL')}: el saldo disponible en WebGun es insuficiente. No se descontó dinero.` })
+    })
+  }
+
   private async process(job: Job): Promise<void> {
     const [request] = await this.db.select().from(requests).where(eq(requests.id, job.requestId)).limit(1)
     if (!request || request.status !== 'processing' || !request.approvedAmount || request.approvedAmount <= 0 ||
         (request.kind === 'registration' && !operationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, request.contactJid)) ||
         (request.kind === 'recharge' && (!request.hasProof || request.approvedAmount > 99_999_999 ||
           !operationAllowed(this.config.webgunRechargeMode, this.config.webgunRechargeAllowlist, request.contactJid))) ||
-        request.kind === 'withdrawal') {
+        (request.kind === 'withdrawal' && (!request.clientConfirmedAt || !request.summary || !allowedWithdrawalAmount(request.approvedAmount) ||
+          !operationAllowed(this.config.webgunWithdrawalMode, this.config.webgunWithdrawalAllowlist, request.contactJid)))) {
       await this.markReview(job.requestId, 'REQUEST_INVALID')
       return
     }
@@ -111,7 +147,23 @@ export class WebgunWorker {
             .where(and(eq(webgunJobs.requestId, job.requestId), eq(webgunJobs.status, 'preparing')))
           if (updated[0].affectedRows !== 1) throw new Error('JOB_STATE_CHANGED')
         }
-      if (request.kind === 'recharge') {
+      if (request.kind === 'withdrawal') {
+        const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+          .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
+        const [lock] = await this.db.select({ requestId: withdrawalLocks.requestId }).from(withdrawalLocks)
+          .where(eq(withdrawalLocks.contactJid, request.contactJid)).limit(1)
+        if (!account || lock?.requestId !== request.id) { await this.markReview(job.requestId, 'WITHDRAWAL_LINK_INVALID'); return }
+        try {
+          const result = await withdrawWebgunFunds(this.credentials, account.user, request.approvedAmount, beforeSubmit)
+          await this.completeWithdrawal(request, result)
+        } catch (error) {
+          if (error instanceof Error && error.message === 'WEBGUN_INSUFFICIENT_FUNDS') {
+            await this.rejectInsufficient(request)
+            return
+          }
+          throw error
+        }
+      } else if (request.kind === 'recharge') {
         const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
         if (!account) { await this.markReview(job.requestId, 'ACCOUNT_UNLINKED'); return }

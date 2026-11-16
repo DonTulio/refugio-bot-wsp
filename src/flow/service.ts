@@ -2,11 +2,12 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { and, asc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts, webgunJobs } from '../db/schema.js'
+import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { IntentAgent, amountsIn } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
+import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision } from './withdrawal.js'
 
 const REMINDER_MS = 30 * 60 * 1000
 type Request = typeof requests.$inferSelect
@@ -50,6 +51,10 @@ export class FlowService {
     return operationAllowed(this.config.webgunRechargeMode, this.config.webgunRechargeAllowlist, jid)
   }
 
+  private withdrawalIsLive(jid: string): boolean {
+    return operationAllowed(this.config.webgunWithdrawalMode, this.config.webgunWithdrawalAllowlist, jid)
+  }
+
   private async transferInstructions(): Promise<string> {
     const [row] = await this.db.select({ instructions: transferSettings.instructions }).from(transferSettings)
       .where(eq(transferSettings.id, 1)).limit(1)
@@ -86,7 +91,8 @@ export class FlowService {
 
   private async pendingFor(jid: string, kind?: Request['kind']) {
     const active = await this.db.select().from(requests).where(and(eq(requests.contactJid, jid),
-      inArray(requests.status, ['collecting', 'awaiting_approval', 'approved', 'processing']))).orderBy(asc(requests.createdAt)).limit(10)
+      or(inArray(requests.status, ['collecting', 'awaiting_client_confirmation', 'awaiting_approval', 'approved', 'processing', 'awaiting_payout']),
+        and(eq(requests.kind, 'withdrawal'), eq(requests.status, 'needs_review'))))).orderBy(asc(requests.createdAt)).limit(10)
     return kind ? active.find(request => request.kind === kind) : active[0]
   }
 
@@ -157,9 +163,56 @@ export class FlowService {
         await this.queue(`client:destination:${message.id}`, message.senderJid, `Para el retiro ${active.code}, escribe tus datos de cuenta de destino en un solo mensaje.`)
         return
       }
-      await this.db.update(requests).set({ status: 'awaiting_approval', summary: details.slice(0, 1000),
-        updatedAt: new Date(), nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
-      await this.queue(`client:withdrawal-ok:${active.id}`, message.senderJid, `Recibí los datos para el retiro ${active.code}. La solicitud queda pendiente del administrador. Todavía no se consulta saldo ni se mueve dinero: esta fase es una simulación.`)
+      await this.db.update(requests).set({ status: 'awaiting_client_confirmation', summary: details.slice(0, 1000),
+        updatedAt: new Date() }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      await this.queue(`client:withdrawal-confirm:${active.id}`, message.senderJid,
+        `Confirma los datos de tu retiro ${active.code} por ${money(active.requestedAmount)}:\n${details.slice(0, 1000)}\nSi son correctos, responde «sí ${active.code}». Si hay un error, responde «cancelar ${active.code}» y solicita uno nuevo. Tú eres responsable de que la cuenta de destino sea correcta. Tras confirmar, verificaremos el saldo y descontaremos en WebGun; la transferencia quedará pendiente del administrador.`)
+      return
+    }
+    if (active?.status === 'awaiting_client_confirmation' && active.kind === 'withdrawal') {
+      const decision = clientWithdrawalDecision(message.text ?? '', active.code)
+      if (decision === 'cancel') {
+        await this.db.transaction(async tx => {
+          const updated = await tx.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
+            .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_client_confirmation')))
+          if (updated[0].affectedRows === 1) await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, active.id))
+        })
+        await this.queue(`client:withdrawal-cancelled:${active.id}`, message.senderJid,
+          `Cancelé el retiro ${active.code}. No se descontó saldo en WebGun.`)
+        return
+      }
+      if (decision !== 'confirm') {
+        await this.queue(`client:withdrawal-clarify:${message.id}`, message.senderJid,
+          `Para el retiro ${active.code}, responde «sí ${active.code}» si confirmas monto y cuenta, o «cancelar ${active.code}».`)
+        return
+      }
+      const updated = await this.db.update(requests).set({ status: 'approved', approvedAmount: active.requestedAmount,
+        clientConfirmedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_client_confirmation')))
+      if (updated[0].affectedRows === 1) await this.queue(`client:withdrawal-accepted:${active.id}`, message.senderJid,
+        `Confirmaste el retiro ${active.code} por ${money(active.requestedAmount)}. Verificaremos el saldo antes de descontarlo.`, active.id)
+      return
+    }
+    if (active?.status === 'needs_review' && active.kind === 'withdrawal') {
+      const [job] = await this.db.select({ status: webgunJobs.status }).from(webgunJobs)
+        .where(eq(webgunJobs.requestId, active.id)).limit(1)
+      if (job?.status !== 'done') {
+        await this.queue(`client:withdrawal-unverified:${message.id}`, message.senderJid,
+          `El resultado del descuento ${active.code} aún se está verificando manualmente. No se hará otro descuento ni una transferencia hasta aclararlo.`)
+        return
+      }
+      const correction = (message.text ?? '').match(/^datos\s*:\s*(.{8,1000})$/is)?.[1]?.trim()
+      if (!correction) {
+        await this.queue(`client:withdrawal-review:${message.id}`, message.senderJid,
+          `El retiro ${active.code} sigue en revisión. Si debes corregir la cuenta de destino, responde «datos: banco, tipo y número de cuenta». No se hará otro descuento.`)
+        return
+      }
+      await this.db.update(requests).set({ summary: correction, updatedAt: new Date() })
+        .where(and(eq(requests.id, active.id), eq(requests.status, 'needs_review')))
+      if (active.assignedAdminId) await this.queue(`admin:withdrawal-correction:${message.id}`, await this.adminJid(active.assignedAdminId),
+        `${active.code}: el cliente informó nuevos datos de destino después del descuento WebGun. Verifica antes de transferir:\n${correction}`, active.id)
+      await this.queue(`client:withdrawal-correction:${message.id}`, message.senderJid,
+        `Recibí los nuevos datos para ${active.code}. El administrador los revisará; no se hará otro descuento.`)
       return
     }
 
@@ -204,8 +257,44 @@ export class FlowService {
         return
       }
     }
-    if (intent.kind === 'withdrawal' && (!validAmount(intent.amount) || intent.amount < 10_001)) {
-      await this.queue(`client:min:${message.id}`, message.senderJid, 'Para solicitar un retiro, indícame un monto desde $10.001. En esta fase todavía no se consulta el saldo de Webgun.')
+    if (intent.kind === 'withdrawal') {
+      if (!this.withdrawalIsLive(message.senderJid) && this.config.whatsappMode === 'evolution') {
+        await this.queue(`client:withdrawal-disabled:${message.id}`, message.senderJid,
+          'Los retiros por WhatsApp todavía no están disponibles. Te avisaremos cuando se habiliten.')
+        return
+      }
+      const amount = rechargeAmount(message.text ?? '')
+      if (!allowedWithdrawalAmount(amount)) {
+        await this.queue(`client:min:${message.id}`, message.senderJid,
+          'Para solicitar un retiro, indícame un solo monto desde $10.001, por ejemplo «retirar 12 mil».')
+        return
+      }
+      const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
+      if (!linked) {
+        await this.queue(`client:withdrawal-unlinked:${message.id}`, message.senderJid,
+          'Aún no encuentro una cuenta WebGun vinculada a este WhatsApp. Para crear una, dime «quiero jugar».')
+        return
+      }
+      const id = randomUUID(), requestCode = code()
+      try {
+        await this.db.transaction(async tx => {
+          await tx.insert(requests).values({ id, code: requestCode, contactJid: message.senderJid,
+            kind: 'withdrawal', status: 'collecting', requestedAmount: amount })
+          await tx.insert(withdrawalLocks).values({ contactJid: message.senderJid, requestId: id })
+        })
+      } catch (error) {
+        if (!duplicate(error)) throw error
+        const [lock] = await this.db.select({ requestId: withdrawalLocks.requestId }).from(withdrawalLocks)
+          .where(eq(withdrawalLocks.contactJid, message.senderJid)).limit(1)
+        const [pending] = lock ? await this.db.select({ code: requests.code }).from(requests)
+          .where(eq(requests.id, lock.requestId)).limit(1) : []
+        await this.queue(`client:withdrawal-locked:${message.id}`, message.senderJid,
+          `Ya tienes un retiro pendiente${pending ? ` (${pending.code})` : ''}. Debe terminar antes de solicitar otro.`)
+        return
+      }
+      await this.queue(`client:new:${id}`, message.senderJid,
+        `Recibí la solicitud de retiro ${requestCode} por ${money(amount)} para la cuenta WebGun ${linked.user}. Envíame los datos completos de la cuenta bancaria donde quieres recibir la transferencia. Después te pediré confirmarlos antes de consultar el saldo y descontar.`)
       return
     }
     const amount = intent.kind === 'registration' ? 5000
@@ -244,18 +333,132 @@ export class FlowService {
     return admin.jid
   }
 
+  private async receivePayoutAdmin(message: Incoming, target: Request, adminId: string, input: string) {
+    const [job] = await this.db.select({ status: webgunJobs.status }).from(webgunJobs)
+      .where(eq(webgunJobs.requestId, target.id)).limit(1)
+    if (job?.status !== 'done') {
+      const decision = manualDebitDecision(input)
+      if (job?.status === 'needs_review' && target.status === 'needs_review' && decision === 'debited') {
+        const resolved = await this.db.transaction(async tx => {
+          const updated = await tx.update(webgunJobs).set({ status: 'done', errorCode: 'MANUALLY_CONFIRMED',
+            updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, target.id), eq(webgunJobs.status, 'needs_review')))
+          if (updated[0].affectedRows !== 1) return false
+          const requestUpdated = await tx.update(requests).set({ status: 'awaiting_payout', nextReminderAt: new Date(Date.now() + REMINDER_MS),
+            updatedAt: new Date() }).where(and(eq(requests.id, target.id), eq(requests.status, 'needs_review')))
+          if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de retiro cambió durante la conciliación')
+          await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.debit_manually_confirmed' })
+          return true
+        })
+        if (resolved) await this.queue(`client:withdrawal-manually-confirmed:${target.id}`, target.contactJid,
+          `El descuento del retiro ${target.code} fue confirmado tras revisión. La transferencia bancaria sigue pendiente del administrador.`, target.id)
+        await this.queue(`admin:withdrawal-manually-confirmed:${message.id}`, message.senderJid,
+          resolved ? `${target.code}: descuento conciliado; ahora corresponde realizar la transferencia.` : `${target.code}: ya fue resuelta.`)
+        return
+      }
+      if (job?.status === 'needs_review' && target.status === 'needs_review' && decision === 'not_debited') {
+        const resolved = await this.db.transaction(async tx => {
+          const updated = await tx.update(webgunJobs).set({ status: 'done', errorCode: 'NO_DEBIT_CONFIRMED',
+            updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, target.id), eq(webgunJobs.status, 'needs_review')))
+          if (updated[0].affectedRows !== 1) return false
+          const requestUpdated = await tx.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
+            .where(and(eq(requests.id, target.id), eq(requests.status, 'needs_review')))
+          if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de retiro cambió durante la conciliación')
+          await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, target.id))
+          await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.no_debit_manually_confirmed' })
+          return true
+        })
+        if (resolved) await this.queue(`client:withdrawal-no-debit:${target.id}`, target.contactJid,
+          `Tras revisar WebGun, se confirmó que el retiro ${target.code} no descontó saldo. Puedes solicitar uno nuevo si lo deseas.`, target.id)
+        await this.queue(`admin:withdrawal-no-debit:${message.id}`, message.senderJid,
+          resolved ? `${target.code}: sin descuento confirmado; solicitud cerrada.` : `${target.code}: ya fue resuelta.`)
+        return
+      }
+      await this.queue(`admin:payout-unverified:${message.id}`, message.senderJid,
+        `${target.code}: el descuento WebGun no está confirmado. Revisa el saldo y responde «descuento confirmado ${target.code}» o «sin descuento ${target.code}». No transfieras hasta conciliarlo.`)
+      return
+    }
+    const decision = payoutAdminDecision(input, !!message.mediaData)
+    if (decision === 'unclear') {
+      await this.queue(`admin:payout-clarify:${message.id}`, message.senderJid,
+        `${target.code}: responde «transferido» o envía el comprobante si ya pagaste; si hay un problema, escribe «error: motivo».`)
+      return
+    }
+    if (decision === 'problem') {
+      const reason = input.slice(0, 500) || 'El administrador reportó un problema con la cuenta de destino.'
+      const updated = await this.db.update(requests).set({ status: 'needs_review', adminReason: reason,
+        nextReminderAt: null, updatedAt: new Date() })
+        .where(and(eq(requests.id, target.id), inArray(requests.status, ['awaiting_payout', 'needs_review']), eq(requests.assignedAdminId, adminId)))
+      if (updated[0].affectedRows === 1) {
+        await this.queue(`client:payout-problem:${message.id}`, target.contactJid,
+          `El retiro ${target.code} está en revisión por un problema al transferir: ${reason}. El saldo ya fue descontado de WebGun y no se descontará otra vez. Si debes corregir la cuenta, responde «datos: banco, tipo y número de cuenta».`, target.id)
+        await this.queue(`admin:payout-problem:${message.id}`, message.senderJid,
+          `${target.code}: quedó en revisión. No se devolverá saldo automáticamente ni se hará otro descuento.`, target.id)
+      }
+      return
+    }
+    let mediaData = message.mediaData, mediaMime = message.mediaMime
+    if (mediaData && mediaMime) {
+      if (mediaData.startsWith('{') && this.config.whatsappMode === 'evolution') {
+        const retrieved = await this.evolution.getMedia(JSON.parse(mediaData) as Record<string, unknown>)
+        mediaData = retrieved.base64
+        mediaMime = retrieved.mimetype
+      }
+      if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(mediaMime ?? '') || mediaData.length > 4_000_000) {
+        await this.queue(`admin:payout-proof-invalid:${message.id}`, message.senderJid,
+          `${target.code}: el comprobante debe ser JPG, PNG, WebP o PDF de menor tamaño. Envíalo otra vez o confirma por texto.`)
+        return
+      }
+    }
+    const completed = await this.db.transaction(async tx => {
+      const updated = await tx.update(requests).set({ status: 'completed', hasProof: mediaData && mediaMime ? 1 : target.hasProof,
+        nextReminderAt: null, updatedAt: new Date() })
+        .where(and(eq(requests.id, target.id), inArray(requests.status, ['awaiting_payout', 'needs_review']), eq(requests.assignedAdminId, adminId)))
+      if (updated[0].affectedRows !== 1) return false
+      await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, target.id))
+      await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.payout_confirmed' })
+      await tx.insert(outgoingMessages).values({ dedupeKey: `client:payout-complete:${target.id}`,
+        requestId: target.id, recipientJid: target.contactJid,
+        body: `El administrador confirmó la transferencia del retiro ${target.code} por ${money(target.approvedAmount)}. La solicitud quedó finalizada.` })
+      if (mediaData && mediaMime) await tx.insert(outgoingMessages).values({ dedupeKey: `client:payout-proof:${target.id}`,
+        requestId: target.id, recipientJid: target.contactJid,
+        body: `Comprobante de transferencia del retiro ${target.code}`, mediaData, mediaMime })
+      return true
+    })
+    await this.queue(`admin:payout-confirmed:${message.id}`, message.senderJid,
+      completed ? `${target.code}: transferencia confirmada; cliente avisado.` : `${target.code}: ya estaba resuelta.`)
+  }
+
   private async receiveAdmin(message: Incoming, adminId: string) {
     let target: Request | undefined
+    let explicitlyTargeted = false
     const codeMatch = message.text?.match(/\bR[0-9A-F]{8}\b/i)?.[0]?.toUpperCase()
-    if (codeMatch) [target] = await this.db.select().from(requests).where(eq(requests.code, codeMatch)).limit(1)
+    if (codeMatch) {
+      [target] = await this.db.select().from(requests).where(eq(requests.code, codeMatch)).limit(1)
+      explicitlyTargeted = !!target
+    }
     if (!target && message.quotedMessageId) {
       const [quoted] = await this.db.select({ requestId: outgoingMessages.requestId }).from(outgoingMessages)
         .where(and(eq(outgoingMessages.remoteMessageId, message.quotedMessageId), eq(outgoingMessages.recipientJid, message.senderJid))).limit(1)
-      if (quoted?.requestId) [target] = await this.db.select().from(requests).where(eq(requests.id, quoted.requestId)).limit(1)
+      if (quoted?.requestId) {
+        [target] = await this.db.select().from(requests).where(eq(requests.id, quoted.requestId)).limit(1)
+        explicitlyTargeted = !!target
+      }
     }
     if (!target) {
-      const pending = await this.db.select().from(requests).where(and(eq(requests.assignedAdminId, adminId), eq(requests.status, 'awaiting_approval'))).limit(2)
+      const pending = await this.db.select().from(requests).where(and(eq(requests.assignedAdminId, adminId),
+        inArray(requests.status, ['awaiting_approval', 'awaiting_payout']))).limit(2)
       if (pending.length === 1) target = pending[0]
+    }
+    if (target?.assignedAdminId === adminId && target.kind === 'withdrawal' &&
+        (target.status === 'awaiting_payout' || target.status === 'needs_review')) {
+      if (message.mediaData && !explicitlyTargeted) {
+        await this.queue(`admin:payout-target:${message.id}`, message.senderJid,
+          `Para asociar el comprobante al retiro ${target.code}, responde al mensaje de esa solicitud o incluye su código en el texto de la imagen.`)
+        return
+      }
+      const input = message.text?.replace(/\bR[0-9A-F]{8}\b/ig, '').trim() ?? ''
+      await this.receivePayoutAdmin(message, target, adminId, input)
+      return
     }
     if (!target || target.assignedAdminId !== adminId || target.status !== 'awaiting_approval') {
       await this.queue(`admin:unmatched:${message.id}`, message.senderJid, 'No pude asociar esa respuesta a una solicitud pendiente asignada a ti. Responde al mensaje de la solicitud o escribe su código, por ejemplo R1234ABCD.')
@@ -324,11 +527,11 @@ export class FlowService {
     const connected = available.filter((admin): admin is { id: string; jid: string } => !!admin.jid)
     if (!connected.length) return
     const allPending = await this.db.select({ id: requests.id, assignedAdminId: requests.assignedAdminId }).from(requests)
-      .where(eq(requests.status, 'awaiting_approval'))
+      .where(inArray(requests.status, ['awaiting_approval', 'awaiting_payout']))
     const load = new Map(connected.map(admin => [admin.id, allPending.filter(request => request.assignedAdminId === admin.id).length]))
     const totals = await this.db.select({ adminId: requests.assignedAdminId, total: sql<number>`count(*)` }).from(requests).groupBy(requests.assignedAdminId)
     const assignedCount = new Map(totals.map(item => [item.adminId, Number(item.total)]))
-    const unassigned = await this.db.select().from(requests).where(and(eq(requests.status, 'awaiting_approval'), isNull(requests.assignedAdminId))).limit(20)
+    const unassigned = await this.db.select().from(requests).where(and(inArray(requests.status, ['awaiting_approval', 'awaiting_payout']), isNull(requests.assignedAdminId))).limit(20)
     for (const request of unassigned) {
       const chosen = [...connected].sort((a, b) => (load.get(a.id)! - load.get(b.id)!) ||
         ((assignedCount.get(a.id) ?? 0) - (assignedCount.get(b.id) ?? 0)) || a.id.localeCompare(b.id))[0]
@@ -339,10 +542,17 @@ export class FlowService {
         assignedCount.set(chosen.id, (assignedCount.get(chosen.id) ?? 0) + 1)
       }
     }
-    const assigned = await this.db.select().from(requests).where(eq(requests.status, 'awaiting_approval')).limit(100)
+    const assigned = await this.db.select().from(requests).where(inArray(requests.status, ['awaiting_approval', 'awaiting_payout'])).limit(100)
     for (const request of assigned) {
       if (!request.assignedAdminId) continue
       const jid = await this.adminJid(request.assignedAdminId)
+      if (request.status === 'awaiting_payout') {
+        const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+          .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
+        await this.queue(`admin:payout:${request.id}:${jid}`, jid,
+          `RETIRO PENDIENTE DE TRANSFERENCIA · ${request.code}\nWebGun ya descontó ${money(request.approvedAmount)} de la cuenta ${account?.user ?? 'desconocida'}.\nCliente: ${request.contactJid}\nDestino confirmado por el cliente:\n${request.summary ?? 'sin datos'}\nTransfiere ese monto y responde a este mensaje «transferido» o envía el comprobante. Si hay un problema, responde «error: motivo». No vuelvas a descontar en WebGun.`, request.id)
+        continue
+      }
       const live = request.kind === 'registration' ? this.registrationIsLive(request.contactJid)
         : request.kind === 'recharge' ? this.rechargeIsLive(request.contactJid) : false
       const [account] = request.kind === 'recharge'
@@ -359,6 +569,36 @@ export class FlowService {
   private async finalizeDecisions() {
     const approved = await this.db.select().from(requests).where(eq(requests.status, 'approved')).limit(100)
     for (const request of approved) {
+      if (request.kind === 'withdrawal' && this.withdrawalIsLive(request.contactJid)) {
+        const queued = await this.db.transaction(async tx => {
+          const updated = await tx.update(requests).set({ status: 'processing', updatedAt: new Date() })
+            .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+          if (updated[0].affectedRows !== 1) return false
+          await tx.insert(webgunJobs).values({ requestId: request.id })
+          return true
+        })
+        if (queued) await this.queue(`client:withdrawing:${request.id}`, request.contactJid,
+          `Estoy comprobando el saldo del retiro ${request.code}. Te avisaré cuando WebGun confirme el descuento.`, request.id)
+        continue
+      }
+      if (request.kind === 'withdrawal' && this.config.whatsappMode === 'evolution') {
+        const updated = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
+          .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+        if (updated[0].affectedRows === 1) {
+          const [admin] = await this.db.select({ jid: admins.whatsappJid }).from(admins).limit(1)
+          if (admin?.jid) await this.queue(`admin:withdrawal-disabled:${request.id}`, admin.jid,
+            `${request.code}: el retiro confirmado por el cliente se detuvo porque el modo real está apagado. No se hizo descuento. Revisa la solicitud.`, request.id)
+        }
+        continue
+      }
+      if (request.kind === 'withdrawal') {
+        await this.db.transaction(async tx => {
+          const updated = await tx.update(requests).set({ status: 'simulated', updatedAt: new Date() })
+            .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+          if (updated[0].affectedRows === 1) await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, request.id))
+        })
+        continue
+      }
       if (request.kind === 'recharge' && this.rechargeIsLive(request.contactJid)) {
         const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
@@ -420,15 +660,17 @@ export class FlowService {
   }
 
   private async reminders() {
-    const due = await this.db.select().from(requests).where(and(eq(requests.status, 'awaiting_approval'), lte(requests.nextReminderAt, new Date()))).limit(50)
+    const due = await this.db.select().from(requests).where(and(inArray(requests.status, ['awaiting_approval', 'awaiting_payout']), lte(requests.nextReminderAt, new Date()))).limit(50)
     for (const request of due) {
       if (!request.assignedAdminId || !request.nextReminderAt) continue
       const scheduled = request.nextReminderAt.getTime()
       const updated = await this.db.update(requests).set({ nextReminderAt: new Date(Date.now() + REMINDER_MS) })
-        .where(and(eq(requests.id, request.id), eq(requests.status, 'awaiting_approval'), eq(requests.nextReminderAt, request.nextReminderAt)))
+        .where(and(eq(requests.id, request.id), eq(requests.status, request.status), eq(requests.nextReminderAt, request.nextReminderAt)))
       if (updated[0].affectedRows === 1) {
         await this.queue(`reminder:${request.id}:${scheduled}`, await this.adminJid(request.assignedAdminId),
-          `Recordatorio: la solicitud ${request.code} sigue pendiente de tu decisión.`, request.id)
+          request.status === 'awaiting_payout'
+            ? `Recordatorio: el retiro ${request.code} ya fue descontado de WebGun y sigue pendiente de tu transferencia o confirmación.`
+            : `Recordatorio: la solicitud ${request.code} sigue pendiente de tu decisión.`, request.id)
       }
     }
   }

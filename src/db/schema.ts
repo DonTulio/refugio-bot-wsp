@@ -34,13 +34,14 @@ export const requests = mysqlTable('requests', {
   code: varchar('code', { length: 12 }).notNull().unique(),
   contactJid: varchar('contact_jid', { length: 100 }).notNull().references(() => contacts.jid),
   kind: mysqlEnum('kind', ['registration', 'recharge', 'withdrawal']).notNull(),
-  status: mysqlEnum('status', ['collecting', 'awaiting_approval', 'approved', 'processing', 'completed', 'rejected', 'simulated', 'needs_review']).notNull(),
+  status: mysqlEnum('status', ['collecting', 'awaiting_client_confirmation', 'awaiting_approval', 'approved', 'processing', 'awaiting_payout', 'completed', 'rejected', 'cancelled', 'insufficient_funds', 'simulated', 'needs_review']).notNull(),
   requestedAmount: bigint('requested_amount', { mode: 'number' }),
   approvedAmount: bigint('approved_amount', { mode: 'number' }),
   summary: text('summary'),
   hasProof: int('has_proof').notNull().default(0),
   assignedAdminId: varchar('assigned_admin_id', { length: 36 }).references(() => admins.id),
   adminReason: text('admin_reason'),
+  clientConfirmedAt: timestamp('client_confirmed_at'),
   nextReminderAt: timestamp('next_reminder_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
@@ -89,6 +90,12 @@ export const outgoingMessages = mysqlTable('outgoing_messages', {
 export const webgunAccounts = mysqlTable('webgun_accounts', {
   contactJid: varchar('contact_jid', { length: 100 }).primaryKey().references(() => contacts.jid),
   webgunUser: varchar('webgun_user', { length: 20 }).notNull().unique(),
+  requestId: varchar('request_id', { length: 36 }).notNull().unique().references(() => requests.id),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+})
+
+export const withdrawalLocks = mysqlTable('withdrawal_locks', {
+  contactJid: varchar('contact_jid', { length: 100 }).primaryKey().references(() => contacts.jid),
   requestId: varchar('request_id', { length: 36 }).notNull().unique().references(() => requests.id),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 })

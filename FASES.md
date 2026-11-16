@@ -49,9 +49,12 @@ Prueba de usabilidad posterior: una foto con el monto escrito en la descripción
 
 ## Fase 5: retiros
 
+Estado: implementación preparada, con ejecución real desactivada. WebGun mostró en lectura de prueba que el saldo aparece después de ingresar el usuario. El adaptador rechazó un retiro de $10.001 al ver $5.000 disponibles, antes de abrir la confirmación; no se pulsó «Retirar» ni «Confirmar». Falta una prueba autorizada de descuento real, transferencia bancaria del administrador y aviso final antes de cerrar esta fase.
+
 - Consultar saldo, aplicar mínimo de 10.001 y permitir solo un retiro pendiente por usuario.
-- Enviar datos de destino al administrador; aceptar su confirmación o comprobante de transferencia y luego descontar en Webgun.
-- Resolver fallos posteriores a la transferencia mediante revisión manual y conciliación.
+- Solicitar al cliente los datos de destino y confirmación expresa del monto y cuenta.
+- Descontar en WebGun tras comprobar saldo suficiente; después avisar al administrador para transferir.
+- Registrar confirmación o comprobante del administrador para finalizar; mantener casos dudosos en revisión manual sin repetir el descuento.
 - Entregable: retiro real comprobable sin ejecuciones duplicadas. Commit funcional.
 
 ## Fase 6: producción y operación

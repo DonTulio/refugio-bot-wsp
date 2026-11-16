@@ -2,6 +2,7 @@ import { chromium, type Frame, type Page } from 'playwright'
 
 export type RegistrationResult = { user: string; password: string; amount: number; accessUrl: string }
 export type RechargeResult = { user: string; amount: number; previousBalance: number }
+export type WithdrawalResult = { user: string; amount: number; previousBalance: number }
 
 function modalAmount(value: string | undefined): number {
   const text = value?.trim() ?? ''
@@ -23,6 +24,20 @@ export function parseBalanceLegend(legend: string): number {
   const balance = Number(match[1])
   if (!Number.isFinite(balance) || balance < 0) throw new Error('WEBGUN_BALANCE_UNAVAILABLE')
   return balance
+}
+
+export function parseWithdrawalConfirmation(text: string, expectedAmount: number): void {
+  const shown = text.match(/Confirmar retiro de\s+(\d[\d.]*)\s+CLP\?/i)?.[1]
+  if (!shown || Number(shown.replace(/\./g, '')) !== expectedAmount) throw new Error('WITHDRAWAL_CONFIRMATION_MISMATCH')
+}
+
+export function parseWithdrawalResult(values: Record<string, string>, expectedUser: string,
+  expectedAmount: number, previousBalance: number): WithdrawalResult {
+  const user = values['Nombre de usuario']?.trim()
+  const amount = modalAmount(values.Monto)
+  if (user !== expectedUser || !/^\d{6}$/.test(user) || amount !== expectedAmount ||
+      !Number.isFinite(previousBalance) || previousBalance < expectedAmount) throw new Error('RESULT_UNVERIFIED')
+  return { user, amount, previousBalance }
 }
 
 export function parseRegistrationResult(values: Record<string, string>, href: string, expectedAmount: number,
@@ -120,6 +135,37 @@ export async function rechargeWebgunAccount(settings: { url: string; username: s
     const modal = frame.locator('.modal-content:visible').filter({ has: frame.locator('.modal-title', { hasText: 'Recargar Usuario' }) }).first()
     await modal.waitFor({ state: 'visible', timeout: 30_000 })
     return parseRechargeResult(await modalValues(modal), user, amount, previousBalance)
+  } finally {
+    await browser.close()
+  }
+}
+
+export async function withdrawWebgunFunds(settings: { url: string; username: string; password: string },
+  user: string, amount: number, beforeConfirm: () => Promise<void>): Promise<WithdrawalResult> {
+  checkedLoginUrl(settings.url)
+  if (!/^\d{6}$/.test(user)) throw new Error('WEBGUN_USER_INVALID')
+  if (!Number.isSafeInteger(amount) || amount < 10_001 || amount > 99_999_999) throw new Error('WEBGUN_AMOUNT_INVALID')
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const context = await browser.newContext({ acceptDownloads: false })
+    context.setDefaultTimeout(15_000)
+    const page = await context.newPage()
+    const frame = await openWebgun(page, settings)
+    await frame.locator('#request-withdrawal #login-withdrawal').fill(user)
+    await frame.locator('#request-withdrawal #amount-withdrawal').click()
+    await frame.locator('#request-withdrawal .form-legend').filter({ hasText: 'Balance:' }).waitFor({ state: 'visible', timeout: 20_000 })
+    const previousBalance = parseBalanceLegend(await frame.locator('#request-withdrawal .form-legend').innerText())
+    if (previousBalance < amount) throw new Error('WEBGUN_INSUFFICIENT_FUNDS')
+    await frame.locator('#request-withdrawal #amount-withdrawal').fill(String(amount))
+    await frame.locator('#request-withdrawal button[type="submit"]').filter({ hasText: /^Retirar$/ }).click()
+    const confirmation = frame.locator('.modal-content:visible').filter({ has: frame.locator('.modal-title', { hasText: 'Confirmar retiro' }) }).first()
+    await confirmation.waitFor({ state: 'visible', timeout: 20_000 })
+    parseWithdrawalConfirmation(await confirmation.locator('.modal-item').innerText(), amount)
+    await beforeConfirm()
+    await confirmation.getByRole('button', { name: 'Confirmar', exact: true }).click()
+    const success = frame.locator('.modal-content:visible').filter({ has: frame.locator('.modal-title', { hasText: 'Retiro de fondos' }) }).first()
+    await success.waitFor({ state: 'visible', timeout: 30_000 })
+    return parseWithdrawalResult(await modalValues(success), user, amount, previousBalance)
   } finally {
     await browser.close()
   }

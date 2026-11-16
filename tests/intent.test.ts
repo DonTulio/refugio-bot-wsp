@@ -32,6 +32,7 @@ test('customer intent extracts only explicit amounts', async () => {
   assert.deepEqual(await agent.clientIntent('quiero registrarme'), { kind: 'registration', amount: null })
   assert.deepEqual(await agent.clientIntent('quiero cargar 14 mil'), { kind: 'recharge', amount: 14000 })
   assert.deepEqual(await agent.clientIntent('Quiero recargar 14 mio'), { kind: 'recharge', amount: 14000 })
+  assert.deepEqual(await agent.clientIntent('quiero retirar 12 mil'), { kind: 'withdrawal', amount: 12000 })
   assert.deepEqual(amountsIn('cargué 14 lucas'), [14000])
   assert.deepEqual(amountsIn('recargué 14k'), [14000])
   assert.deepEqual(amountsIn('recargué 14.000'), [14000])

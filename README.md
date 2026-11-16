@@ -1,6 +1,6 @@
 # Entretenimiento Refugio
 
-Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agregó recepción y envío por Evolution API, solicitudes y aprobaciones por WhatsApp. La fase 3 incorpora el registro en Webgun mediante un worker de navegador. La fase 4 prepara las recargas con comprobante, aprobación y verificación del modal; su ejecución real se controla con `WEBGUN_RECHARGE_MODE`. Las fases están en [FASES.md](FASES.md).
+Monolito TypeScript con API Fastify, administración Vue y MySQL. Integra solicitudes por WhatsApp mediante Evolution API, registro y recargas en WebGun mediante un worker de navegador, y retiros preparados tras confirmación del cliente. El modo real de cada operación se controla por separado con variables de entorno. Las fases están en [FASES.md](FASES.md).
 
 ## Requisitos locales
 
@@ -79,6 +79,14 @@ La fase se verificó con una recarga real de prueba por $14.000: comprobante, ap
 
 El cliente puede iniciar una recarga con la foto del comprobante y un texto como «quiero cargar 14 mil» en el mismo mensaje. También se reconocen «14.000», «14 lucas», «14k» y la errata frecuente «14 mio». Si llega la foto sin monto, se conserva y se pide solo el monto; si llega el monto sin foto, se pide solo el comprobante. En ningún caso se ejecuta WebGun sin aprobación del administrador.
 
+## Retiros WebGun (fase 5, preparada)
+
+Aplicar la migración `0004` antes de usar esta versión. `WEBGUN_WITHDRAWAL_MODE=off` mantiene desactivados los retiros reales por WhatsApp. Para una prueba autorizada, definir `WEBGUN_WITHDRAWAL_ALLOWLIST` con el WhatsApp del cliente y activar el modo `live` en app y worker. La solicitud requiere una cuenta WebGun vinculada, un monto desde $10.001 y datos bancarios de destino. El bot muestra al cliente el monto y los datos que entregó y exige su confirmación expresa antes de consultar y descontar. Una restricción única en MySQL impide un segundo retiro pendiente para ese WhatsApp.
+
+El worker abre una sesión nueva, consulta el balance mostrado por WebGun y cancela el proceso con aviso de saldo insuficiente si no alcanza. En caso contrario, comprueba el monto del modal «Confirmar retiro», pulsa «Confirmar» una sola vez y verifica usuario y monto en el modal final. **Solo después del descuento confirmado** se asigna al administrador la transferencia bancaria, con los datos confirmados por el cliente. El administrador responde por WhatsApp «transferido» o envía un comprobante; entonces se avisa al cliente y se libera su bloqueo de retiros. Si informa un problema, la solicitud queda en revisión, sin devolución automática ni nuevo descuento. Los datos corregidos del cliente se entregan al administrador para resolverla manualmente.
+
+Un resultado incierto después de pulsar «Confirmar» permanece en revisión y no se reintenta automáticamente. Tras comprobar manualmente WebGun, el administrador responde con el código «descuento confirmado» para continuar con la transferencia o «sin descuento» para cerrar sin pago y liberar otra solicitud. Estas respuestas no vuelven a usar el formulario. Esta fase aún no tiene una prueba de retiro real de extremo a extremo; el modo debe continuar apagado hasta realizarla.
+
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
 ## Acceso y datos
@@ -89,4 +97,4 @@ La configuración del pool MySQL limita conexiones y cola de espera; los errores
 
 ## Documentación consultada
 
-Las fases 1 a 4 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2, OpenAI API y Playwright. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`; Playwright y la imagen del worker usan la misma versión.
+Las fases 1 a 5 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2, OpenAI API y Playwright. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`; Playwright y la imagen del worker usan la misma versión.
