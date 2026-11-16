@@ -1,5 +1,7 @@
+import { isNotNull } from 'drizzle-orm'
 import { loadConfig } from '../config.js'
 import { createDatabase } from '../db/client.js'
+import { admins } from '../db/schema.js'
 import { createApp } from './app.js'
 
 const config = loadConfig()
@@ -24,6 +26,10 @@ process.once('SIGINT', () => { void shutdown() })
 
 try {
   await pool.query('SELECT 1')
+  if (config.whatsappMode === 'evolution') {
+    const [admin] = await db.select({ id: admins.id }).from(admins).where(isNotNull(admins.whatsappJid)).limit(1)
+    if (!admin) throw new Error('Antes de activar WhatsApp, crea un administrador con número vinculado')
+  }
   await app.listen({ host: config.host, port: config.port })
 } catch (error) {
   app.log.error(error, 'No se pudo iniciar la aplicación')
