@@ -12,6 +12,11 @@ if (!username || !/^[a-zA-Z0-9._-]{3,80}$/.test(username)) {
   throw new Error('Uso: npm run admin:create -- nombre_usuario (3-80 caracteres: letras, números, punto, guion)')
 }
 if (!process.stdin.isTTY) throw new Error('Este comando requiere una terminal para ingresar la contraseña')
+const phone = (process.argv[3] ?? process.env.INITIAL_ADMIN_WHATSAPP)?.trim()
+const whatsappJid = phone ? /^\d{8,20}$/.test(phone) ? `${phone}@s.whatsapp.net` : phone : undefined
+if (whatsappJid && !/^\d{5,20}@(s\.whatsapp\.net|lid)$/.test(whatsappJid)) {
+  throw new Error('INITIAL_ADMIN_WHATSAPP debe ser un número con código de país o un ID de WhatsApp válido')
+}
 
 process.stdout.write('Contraseña del nuevo administrador: ')
 const hiddenOutput = new Writable({ write(_chunk, _encoding, callback) { callback() } })
@@ -25,8 +30,8 @@ const { db, pool } = createDatabase(loadConfig())
 try {
   const [existing] = await db.select({ id: admins.id }).from(admins).where(eq(admins.username, username)).limit(1)
   if (existing) throw new Error('Ya existe un administrador con ese nombre')
-  await db.insert(admins).values({ id: randomUUID(), username, passwordHash: await hashPassword(password) })
-  process.stdout.write(`Administrador ${username} creado.\n`)
+  await db.insert(admins).values({ id: randomUUID(), username, whatsappJid, passwordHash: await hashPassword(password) })
+  process.stdout.write(`Administrador ${username} creado${whatsappJid ? ' y vinculado a WhatsApp' : ''}.\n`)
 } finally {
   await pool.end()
 }
