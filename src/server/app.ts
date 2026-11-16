@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import { and, desc, eq, gt, inArray } from 'drizzle-orm'
-import { admins, adminSessions, auditEvents, contacts, outgoingMessages, requests, webgunAccounts } from '../db/schema.js'
+import { admins, adminSessions, auditEvents, contacts, outgoingMessages, requests, transferSettings, webgunAccounts } from '../db/schema.js'
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
 import { FlowService } from '../flow/service.js'
 import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
@@ -179,6 +179,26 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     return { contacts: rows }
   })
 
+  app.get('/api/admin/settings/recharge', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const [settings] = await db.select({ instructions: transferSettings.instructions,
+      updatedAt: transferSettings.updatedAt }).from(transferSettings).where(eq(transferSettings.id, 1)).limit(1)
+    return { instructions: settings?.instructions ?? '', updatedAt: settings?.updatedAt ?? null }
+  })
+
+  app.post<{ Body: { instructions: string } }>('/api/admin/settings/recharge', {
+    schema: { body: { type: 'object', required: ['instructions'], additionalProperties: false,
+      properties: { instructions: { type: 'string', maxLength: 2000 } } } },
+  }, async (request, reply) => {
+    const admin = await adminAccess(request, reply, true)
+    if (!admin) return
+    const instructions = request.body.instructions.trim()
+    await db.insert(transferSettings).values({ id: 1, instructions })
+      .onDuplicateKeyUpdate({ set: { instructions, updatedAt: new Date() } })
+    await db.insert(auditEvents).values({ adminId: admin.id, event: 'settings.recharge.updated' })
+    return { ok: true }
+  })
+
   app.post<{ Body: { phone: string } }>('/api/admin/me/whatsapp', {
     schema: { body: { type: 'object', required: ['phone'], additionalProperties: false,
       properties: { phone: { type: 'string', minLength: 8, maxLength: 100 } } } },
@@ -206,6 +226,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const [record] = await db.select({ username: admins.username, whatsappJid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
     return { ...record, whatsappMode: config.whatsappMode, webgunRegistrationMode: config.webgunRegistrationMode,
       webgunRegistrationRestricted: config.webgunRegistrationAllowlist.length > 0,
+      webgunRechargeMode: config.webgunRechargeMode, webgunRechargeRestricted: config.webgunRechargeAllowlist.length > 0,
       agentEnabled: !!config.openaiApiKey, model: config.openaiModel }
   })
 

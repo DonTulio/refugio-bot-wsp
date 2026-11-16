@@ -2,11 +2,11 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { and, asc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests, webgunAccounts, webgunJobs } from '../db/schema.js'
-import { IntentAgent } from '../agent/intent.js'
+import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts, webgunJobs } from '../db/schema.js'
+import { IntentAgent, amountsIn } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
-import { registrationAllowed } from '../webgun/scope.js'
+import { operationAllowed } from '../webgun/scope.js'
 
 const REMINDER_MS = 30 * 60 * 1000
 type Request = typeof requests.$inferSelect
@@ -25,6 +25,12 @@ function code(): string { return `R${randomBytes(4).toString('hex').toUpperCase(
 function money(amount: number | null): string { return amount === null ? 'sin monto indicado' : `$${amount.toLocaleString('es-CL')}` }
 function label(kind: Request['kind']): string { return { registration: 'registro', recharge: 'recarga', withdrawal: 'retiro' }[kind] }
 function validAmount(value: number | null): value is number { return value !== null && Number.isSafeInteger(value) && value > 0 }
+function rechargeAmount(text: string): number | null {
+  const found = amountsIn(text)
+  if (found.length === 1) return found[0]
+  const small = text.trim().match(/^\$?(\d{1,3})$/)
+  return small ? Number(small[1]) : null
+}
 
 export class FlowService {
   private agent: IntentAgent
@@ -37,7 +43,17 @@ export class FlowService {
   }
 
   private registrationIsLive(jid: string): boolean {
-    return registrationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, jid)
+    return operationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, jid)
+  }
+
+  private rechargeIsLive(jid: string): boolean {
+    return operationAllowed(this.config.webgunRechargeMode, this.config.webgunRechargeAllowlist, jid)
+  }
+
+  private async transferInstructions(): Promise<string> {
+    const [row] = await this.db.select({ instructions: transferSettings.instructions }).from(transferSettings)
+      .where(eq(transferSettings.id, 1)).limit(1)
+    return row?.instructions.trim() ?? ''
   }
 
   async accept(message: Inbound): Promise<boolean> {
@@ -83,6 +99,21 @@ export class FlowService {
 
     const active = await this.pendingFor(message.senderJid)
     if (active?.status === 'collecting' && active.kind === 'recharge') {
+      if (!validAmount(active.requestedAmount)) {
+        const amount = rechargeAmount(message.text ?? '')
+        if (!validAmount(amount)) {
+          await this.queue(`client:recharge-amount:${message.id}`, message.senderJid,
+            `Para la recarga ${active.code}, dime primero el monto en pesos. Después envía la foto o el archivo del comprobante.`)
+          return
+        }
+        await this.db.update(requests).set({ requestedAmount: amount, updatedAt: new Date() })
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting'), isNull(requests.requestedAmount)))
+        if (!message.mediaData) {
+          await this.queue(`client:recharge-proof:${message.id}`, message.senderJid,
+            `Anoté ${money(amount)} para la recarga ${active.code}. Envíame ahora una foto o archivo del comprobante de transferencia.`)
+          return
+        }
+      }
       if (!message.mediaData || !message.mediaMime) {
         await this.queue(`client:proof:${message.id}`, message.senderJid, `Para la recarga ${active.code}, envía una foto o archivo del comprobante.`)
         return
@@ -103,7 +134,8 @@ export class FlowService {
         `Comprobante de solicitud ${active.code}`, active.id, mediaData, mediaMime)
       await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
-      await this.queue(`client:proof-ok:${active.id}`, message.senderJid, `Recibí el comprobante de la recarga ${active.code}. Quedó pendiente de revisión del administrador. Esta fase es una simulación.`)
+      await this.queue(`client:proof-ok:${active.id}`, message.senderJid,
+        `Recibí el comprobante de la recarga ${active.code}. Quedó pendiente de revisión del administrador.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando la recarga esté confirmada en WebGun.' : ' Esta fase es una simulación.'}`)
       return
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
@@ -124,7 +156,7 @@ export class FlowService {
     }
     if (active) {
       const stage = active.status === 'collecting' ? 'esperando información'
-        : active.status === 'processing' ? 'en proceso de creación' : 'pendiente de revisión'
+        : active.status === 'processing' ? 'en proceso en WebGun' : 'pendiente de revisión'
       await this.queue(`client:pending:${message.id}`, message.senderJid, `Tu solicitud ${active.code} sigue ${stage}.`)
       return
     }
@@ -139,6 +171,25 @@ export class FlowService {
       if (linked) {
         await this.queue(`client:linked:${message.id}`, message.senderJid,
           `Este WhatsApp ya está vinculado a la cuenta Webgun ${linked.user}. Para seguir jugando, dime si quieres hacer una recarga o solicitar un retiro; así te guiaré con esa operación.`)
+        return
+      }
+    }
+    if (intent.kind === 'recharge') {
+      if (!this.rechargeIsLive(message.senderJid) && this.config.whatsappMode === 'evolution') {
+        await this.queue(`client:recharge-disabled:${message.id}`, message.senderJid,
+          'Las recargas por WhatsApp todavía no están disponibles. Te avisaremos cuando se habiliten.')
+        return
+      }
+      const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
+      if (!linked) {
+        await this.queue(`client:recharge-unlinked:${message.id}`, message.senderJid,
+          'Aún no encuentro una cuenta WebGun vinculada a este WhatsApp. Para crear una, dime «quiero jugar» y te guiaré con el registro.')
+        return
+      }
+      if (!await this.transferInstructions()) {
+        await this.queue(`client:recharge-unavailable:${message.id}`, message.senderJid,
+          'Los datos de transferencia para recargas todavía no están disponibles. Inténtalo más tarde o consulta al administrador.')
         return
       }
     }
@@ -157,7 +208,9 @@ export class FlowService {
       await this.queue(`client:new:${id}`, message.senderJid,
         `Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. Esperaremos la revisión del administrador.${this.registrationIsLive(message.senderJid) ? ' Te enviaré los datos de acceso cuando la cuenta esté creada y verificada.' : ' Esta fase es una simulación.'}`)
     } else if (intent.kind === 'recharge') {
-      await this.queue(`client:new:${id}`, message.senderJid, `Para la recarga ${requestCode}, envíame una foto o archivo del comprobante de transferencia. El administrador revisará el monto. Esta fase es una simulación; aún no se entregan datos bancarios.`)
+      const instructions = await this.transferInstructions()
+      await this.queue(`client:new:${id}`, message.senderJid,
+        `Recarga ${requestCode}. Datos para transferir:\n${instructions}\n${validAmount(amount) ? `Monto informado: ${money(amount)}.` : 'Indícame el monto que deseas recargar en pesos.'} Envíame una foto o archivo del comprobante; el administrador revisará la operación.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`)
     } else {
       await this.queue(`client:new:${id}`, message.senderJid, `Para el retiro ${requestCode} por ${money(amount)}, escribe tus datos de cuenta de destino en un solo mensaje. Esta fase es una simulación.`)
     }
@@ -207,8 +260,9 @@ export class FlowService {
       return true
     })
     const realRegistration = target.kind === 'registration' && this.registrationIsLive(target.contactJid)
+    const realRecharge = target.kind === 'recharge' && this.rechargeIsLive(target.contactJid)
     await this.queue(`admin:decision:${message.id}`, message.senderJid, result
-      ? `${target.code}: ${intent.decision === 'approve' ? `aprobada por ${money(amount)}` : 'rechazada'}. ${realRegistration && intent.decision === 'approve' ? 'Se iniciará la creación en Webgun y recibirás el resultado.' : realRegistration ? 'No se creará la cuenta.' : 'La operación real no se ejecuta en esta fase.'}`
+      ? `${target.code}: ${intent.decision === 'approve' ? `aprobada por ${money(amount)}` : 'rechazada'}. ${(realRegistration || realRecharge) && intent.decision === 'approve' ? 'Se iniciará la operación en WebGun y recibirás el resultado.' : realRegistration || realRecharge ? 'No se ejecutará la operación.' : 'La operación real no se ejecuta en esta fase.'}`
       : `${target.code} ya fue resuelta; no se ejecutó de nuevo.`)
   }
 
@@ -267,8 +321,13 @@ export class FlowService {
     for (const request of assigned) {
       if (!request.assignedAdminId) continue
       const jid = await this.adminJid(request.assignedAdminId)
+      const live = request.kind === 'registration' ? this.registrationIsLive(request.contactJid)
+        : request.kind === 'recharge' ? this.rechargeIsLive(request.contactJid) : false
+      const [account] = request.kind === 'recharge'
+        ? await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+          .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1) : []
       await this.queue(`admin:request:${request.id}:${jid}`, jid,
-        `${request.kind === 'registration' && this.registrationIsLive(request.contactJid) ? 'REGISTRO WEBGUN' : 'SIMULACIÓN'} · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\nMonto propuesto: ${money(request.requestedAmount)}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. Puedes decir «sí», cambiar el monto o rechazar con motivo.`, request.id)
+        `${live ? `${request.kind === 'registration' ? 'REGISTRO' : 'RECARGA'} WEBGUN` : 'SIMULACIÓN'} · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\n${account ? `Usuario WebGun: ${account.user}\n` : ''}Monto propuesto: ${money(request.requestedAmount)}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje. Verifica la transferencia antes de aprobar.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. Puedes decir «sí», cambiar el monto o rechazar con motivo.`, request.id)
       if (request.kind === 'recharge' && request.hasProof) {
         await this.db.update(outgoingMessages).set({ recipientJid: jid }).where(eq(outgoingMessages.dedupeKey, `proof:${request.id}`))
       }
@@ -278,6 +337,29 @@ export class FlowService {
   private async finalizeDecisions() {
     const approved = await this.db.select().from(requests).where(eq(requests.status, 'approved')).limit(100)
     for (const request of approved) {
+      if (request.kind === 'recharge' && this.rechargeIsLive(request.contactJid)) {
+        const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+          .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
+        if (!account || !request.hasProof || !validAmount(request.approvedAmount) || request.approvedAmount > 99_999_999) {
+          const updated = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
+            .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+          if (updated[0].affectedRows === 1 && request.assignedAdminId) {
+            await this.queue(`admin:recharge-invalid:${request.id}`, await this.adminJid(request.assignedAdminId),
+              `${request.code}: recarga detenida. Falta cuenta vinculada, comprobante o el monto aprobado no cabe en el formulario WebGun. Revisa manualmente.`, request.id)
+          }
+          continue
+        }
+        const queued = await this.db.transaction(async tx => {
+          const updated = await tx.update(requests).set({ status: 'processing', updatedAt: new Date() })
+            .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+          if (updated[0].affectedRows !== 1) return false
+          await tx.insert(webgunJobs).values({ requestId: request.id })
+          return true
+        })
+        if (queued) await this.queue(`client:recharging:${request.id}`, request.contactJid,
+          `La recarga ${request.code} fue aprobada por ${money(request.approvedAmount)}. Te confirmaré cuando figure aplicada en WebGun.`, request.id)
+        continue
+      }
       if (request.kind === 'registration' && this.registrationIsLive(request.contactJid)) {
         const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)

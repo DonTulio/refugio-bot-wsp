@@ -3,7 +3,9 @@ import { createDatabase } from '../db/client.js'
 import { WebgunWorker } from './worker.js'
 
 const config = loadConfig()
-if (config.webgunRegistrationMode !== 'live') throw new Error('Worker Webgun requiere WEBGUN_REGISTRATION_MODE=live')
+if (config.webgunRegistrationMode !== 'live' && config.webgunRechargeMode !== 'live') {
+  throw new Error('Worker Webgun requiere al menos una operación real habilitada')
+}
 const url = process.env.WEBGUN_URL
 const username = process.env.WEBGUN_USERNAME
 const password = process.env.WEBGUN_PASSWORD

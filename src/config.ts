@@ -1,5 +1,5 @@
 import 'dotenv/config'
-import { parseRegistrationAllowlist } from './webgun/scope.js'
+import { parseOperationAllowlist } from './webgun/scope.js'
 
 function required(name: string): string {
   const value = process.env[name]
@@ -18,6 +18,8 @@ export function loadConfig() {
   if (whatsappMode !== 'mock' && whatsappMode !== 'evolution') throw new Error('WHATSAPP_MODE inválido')
   const webgunRegistrationMode = process.env.WEBGUN_REGISTRATION_MODE ?? 'off'
   if (webgunRegistrationMode !== 'off' && webgunRegistrationMode !== 'live') throw new Error('WEBGUN_REGISTRATION_MODE inválido')
+  const webgunRechargeMode = process.env.WEBGUN_RECHARGE_MODE ?? 'off'
+  if (webgunRechargeMode !== 'off' && webgunRechargeMode !== 'live') throw new Error('WEBGUN_RECHARGE_MODE inválido')
   const webgunMessageKey = process.env.WEBGUN_MESSAGE_KEY
   if (webgunRegistrationMode === 'live' && (!webgunMessageKey || webgunMessageKey.length < 32 ||
       webgunMessageKey.startsWith('replace-with-'))) {
@@ -54,9 +56,11 @@ export function loadConfig() {
     openaiApiKey: process.env.OPENAI_API_KEY,
     openaiModel: process.env.OPENAI_MODEL ?? 'gpt-6-luna',
     webgunRegistrationMode,
+    webgunRechargeMode,
     webgunAccessOrigin,
     webgunMessageKey,
-    webgunRegistrationAllowlist: parseRegistrationAllowlist(process.env.WEBGUN_REGISTRATION_ALLOWLIST),
+    webgunRegistrationAllowlist: parseOperationAllowlist(process.env.WEBGUN_REGISTRATION_ALLOWLIST, 'WEBGUN_REGISTRATION_ALLOWLIST'),
+    webgunRechargeAllowlist: parseOperationAllowlist(process.env.WEBGUN_RECHARGE_ALLOWLIST, 'WEBGUN_RECHARGE_ALLOWLIST'),
   }
 }
 

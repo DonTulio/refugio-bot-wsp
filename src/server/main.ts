@@ -26,8 +26,8 @@ process.once('SIGINT', () => { void shutdown() })
 
 try {
   await pool.query('SELECT 1')
-  if (config.webgunRegistrationMode === 'live' && config.whatsappMode !== 'evolution') {
-    throw new Error('El registro Webgun real requiere WhatsApp conectado por Evolution')
+  if ((config.webgunRegistrationMode === 'live' || config.webgunRechargeMode === 'live') && config.whatsappMode !== 'evolution') {
+    throw new Error('Las operaciones Webgun reales requieren WhatsApp conectado por Evolution')
   }
   if (config.whatsappMode === 'evolution') {
     const [admin] = await db.select({ id: admins.id }).from(admins).where(isNotNull(admins.whatsappJid)).limit(1)

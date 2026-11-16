@@ -1,6 +1,6 @@
 # Entretenimiento Refugio
 
-Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agregó recepción y envío por Evolution API, solicitudes y aprobaciones por WhatsApp. La fase 3 incorpora el registro en Webgun mediante un worker de navegador. El registro real se controla con `WEBGUN_REGISTRATION_MODE`; recargas y retiros siguen simulados. Las fases están en [FASES.md](FASES.md).
+Monolito TypeScript con API Fastify, administración Vue y MySQL. La fase 2 agregó recepción y envío por Evolution API, solicitudes y aprobaciones por WhatsApp. La fase 3 incorpora el registro en Webgun mediante un worker de navegador. La fase 4 prepara las recargas con comprobante, aprobación y verificación del modal; su ejecución real se controla con `WEBGUN_RECHARGE_MODE`. Las fases están en [FASES.md](FASES.md).
 
 ## Requisitos locales
 
@@ -69,6 +69,14 @@ docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f comp
 
 Los trabajos se procesan de uno en uno. Si el navegador falla antes del envío del formulario, el worker puede reintentar. Desde que se intenta pulsar «Crear», cualquier resultado incierto pasa a `needs_review` y se avisa al administrador; no se genera otra cuenta automáticamente.
 
+## Recargas WebGun (fase 4, preparada)
+
+Aplicar la migración `0003` antes de arrancar la versión nueva. En la web administrativa, guardar el texto de transferencia que recibirá el cliente (titular, RUT, banco, tipo y número de cuenta). Mientras esté vacío, el bot no abre recargas. El flujo requiere que el WhatsApp ya tenga una cuenta WebGun vinculada, monto y comprobante JPG, PNG, WebP o PDF. El comprobante se envía al administrador, quien verifica la transferencia y aprueba, rechaza o cambia el monto por WhatsApp.
+
+`WEBGUN_RECHARGE_MODE=off` es el valor predeterminado. En Evolution, con este valor el bot no entrega datos bancarios ni abre solicitudes de recarga. Para una prueba autorizada, configurar `WEBGUN_RECHARGE_ALLOWLIST` con el número del cliente y activar `WEBGUN_RECHARGE_MODE=live` tanto en `app` como en `webgun-worker`. El worker abre una sesión nueva, busca el usuario vinculado en el formulario de recarga, lee el saldo mostrado, escribe el monto aprobado y envía el formulario. Solo confirma al cliente si el modal devuelve el mismo usuario y monto. Si el resultado tras el envío no puede verificarse, marca `needs_review` y exige revisión manual antes de cualquier reintento. Apagar el modo y detener el worker después de la prueba.
+
+La ejecución real de esta fase sigue pendiente de una transferencia de prueba con comprobante y aprobación del administrador. No se debe activar `live` sin esos datos.
+
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
 ## Acceso y datos
@@ -79,4 +87,4 @@ La configuración del pool MySQL limita conexiones y cola de espera; los errores
 
 ## Documentación consultada
 
-Las fases 1 a 3 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2, OpenAI API y Playwright. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`; Playwright y la imagen del worker usan la misma versión.
+Las fases 1 a 4 verificaron con Context7 las guías de Fastify, Drizzle ORM, Vue, Tailwind CSS, Evolution API, MySQL2, OpenAI API y Playwright. La elección de [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) se basa en la documentación oficial del modelo. Las versiones instaladas quedan fijadas en `package-lock.json`; Playwright y la imagen del worker usan la misma versión.

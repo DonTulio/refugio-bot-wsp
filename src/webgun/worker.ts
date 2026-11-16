@@ -3,8 +3,8 @@ import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, outgoingMessages, requests, webgunAccounts, webgunJobs } from '../db/schema.js'
 import { seal } from '../security/sealed.js'
-import { createWebgunAccount, type RegistrationResult } from './browser.js'
-import { registrationAllowed } from './scope.js'
+import { createWebgunAccount, rechargeWebgunAccount, type RegistrationResult, type RechargeResult } from './browser.js'
+import { operationAllowed } from './scope.js'
 
 type Job = typeof webgunJobs.$inferSelect
 type Request = typeof requests.$inferSelect
@@ -27,13 +27,13 @@ export class WebgunWorker {
         .where(and(eq(requests.id, requestId), eq(requests.status, 'processing')))
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-review:${requestId}`,
         requestId, recipientJid: request.contactJid,
-        body: `La creación de tu cuenta para ${request.code} necesita una revisión adicional. Te avisaremos cuando confirmemos el resultado.` })
+        body: `${request.kind === 'recharge' ? 'La recarga' : 'La creación de tu cuenta'} para ${request.code} necesita una revisión adicional. Te avisaremos cuando confirmemos el resultado.` })
       if (request.assignedAdminId) {
         const [admin] = await tx.select({ jid: admins.whatsappJid }).from(admins)
           .where(eq(admins.id, request.assignedAdminId)).limit(1)
         if (admin?.jid) await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-review:${requestId}`,
           requestId, recipientJid: admin.jid,
-          body: `${request.code}: resultado de creación en Webgun sin confirmar (${errorCode}). Revisa manualmente antes de intentar otra vez.` })
+          body: `${request.code}: resultado de ${request.kind === 'recharge' ? 'recarga' : 'creación'} en WebGun sin confirmar (${errorCode}). Revisa manualmente antes de intentar otra vez.` })
       }
     })
   }
@@ -73,23 +73,55 @@ export class WebgunWorker {
     })
   }
 
+  private async completeRecharge(request: Request, result: RechargeResult): Promise<void> {
+    await this.db.transaction(async tx => {
+      const jobUpdated = await tx.update(webgunJobs).set({ status: 'done', leaseUntil: null, errorCode: null,
+        updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, request.id), eq(webgunJobs.status, 'submitting')))
+      if (jobUpdated[0].affectedRows !== 1) throw new Error('Estado del trabajo WebGun cambió durante la recarga')
+      const requestUpdated = await tx.update(requests).set({ status: 'completed', updatedAt: new Date() })
+        .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
+      if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante la recarga')
+      await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-recharged:${request.id}`, requestId: request.id,
+        recipientJid: request.contactJid,
+        body: `Tu recarga ${request.code} de $${result.amount.toLocaleString('es-CL')} quedó aplicada en la cuenta WebGun ${result.user}.` })
+      if (request.assignedAdminId) {
+        const [admin] = await tx.select({ jid: admins.whatsappJid }).from(admins)
+          .where(eq(admins.id, request.assignedAdminId)).limit(1)
+        if (admin?.jid) await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-recharged:${request.id}`,
+          requestId: request.id, recipientJid: admin.jid,
+          body: `${request.code}: recarga de $${result.amount.toLocaleString('es-CL')} aplicada a WebGun ${result.user}. Saldo anterior mostrado: $${result.previousBalance.toLocaleString('es-CL')}.` })
+      }
+    })
+  }
+
   private async process(job: Job): Promise<void> {
     const [request] = await this.db.select().from(requests).where(eq(requests.id, job.requestId)).limit(1)
-    if (!request || request.kind !== 'registration' || request.status !== 'processing' ||
-        !registrationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, request.contactJid) ||
-        !request.approvedAmount || request.approvedAmount <= 0) {
+    if (!request || request.status !== 'processing' || !request.approvedAmount || request.approvedAmount <= 0 ||
+        (request.kind === 'registration' && !operationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, request.contactJid)) ||
+        (request.kind === 'recharge' && (!request.hasProof || request.approvedAmount > 99_999_999 ||
+          !operationAllowed(this.config.webgunRechargeMode, this.config.webgunRechargeAllowlist, request.contactJid))) ||
+        request.kind === 'withdrawal') {
       await this.markReview(job.requestId, 'REQUEST_INVALID')
       return
     }
     try {
-      const result = await createWebgunAccount({ ...this.credentials, accessOrigin: this.config.webgunAccessOrigin },
-        request.approvedAmount, async () => {
+      const beforeSubmit = async () => {
           const updated = await this.db.update(webgunJobs).set({ status: 'submitting',
             leaseUntil: new Date(Date.now() + 5 * 60_000), updatedAt: new Date() })
             .where(and(eq(webgunJobs.requestId, job.requestId), eq(webgunJobs.status, 'preparing')))
           if (updated[0].affectedRows !== 1) throw new Error('JOB_STATE_CHANGED')
-        })
-      await this.complete(request, result)
+        }
+      if (request.kind === 'recharge') {
+        const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+          .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
+        if (!account) { await this.markReview(job.requestId, 'ACCOUNT_UNLINKED'); return }
+        const result = await rechargeWebgunAccount(this.credentials, account.user, request.approvedAmount, beforeSubmit)
+        await this.completeRecharge(request, result)
+      } else {
+        const result = await createWebgunAccount({ ...this.credentials, accessOrigin: this.config.webgunAccessOrigin },
+          request.approvedAmount, beforeSubmit)
+        await this.complete(request, result)
+      }
     } catch {
       const [current] = await this.db.select({ status: webgunJobs.status }).from(webgunJobs)
         .where(eq(webgunJobs.requestId, job.requestId)).limit(1)

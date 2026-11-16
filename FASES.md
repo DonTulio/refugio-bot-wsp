@@ -39,6 +39,8 @@ Estado: cerrada. Se verificó de extremo a extremo una solicitud real de registr
 
 ## Fase 4: recargas
 
+Estado: implementación preparada, sin prueba de recarga real. El modo de ejecución permanece apagado. Falta guardar los datos de transferencia en la web administrativa y comprobar una transferencia con comprobante y aprobación por WhatsApp antes de cerrar la fase.
+
 - Configurar en la web administrativa los datos de transferencia que informa el bot.
 - Recibir comprobante, enviar solicitud al administrador, confirmar monto aprobado y ejecutar recarga en Webgun.
 - Entregable: recarga real comprobable, con rechazo, reintento seguro y trazabilidad. Commit funcional.
@@ -59,5 +61,5 @@ Estado: cerrada. Se verificó de extremo a extremo una solicitud real de registr
 
 ## Dependencias por resolver
 
-- Inspección guiada de Webgun para recargas y retiros (fases 4 y 5).
+- Inspección guiada de Webgun para retiros (fase 5).
 - Datos bancarios de recarga y entorno de producción antes de activar los flujos correspondientes.

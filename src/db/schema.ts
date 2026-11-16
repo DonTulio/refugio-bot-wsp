@@ -103,3 +103,9 @@ export const webgunJobs = mysqlTable('webgun_jobs', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 }, (table) => [index('webgun_jobs_status_next_idx').on(table.status, table.nextAttemptAt)])
+
+export const transferSettings = mysqlTable('transfer_settings', {
+  id: int('id').primaryKey(),
+  instructions: text('instructions').notNull(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+})
