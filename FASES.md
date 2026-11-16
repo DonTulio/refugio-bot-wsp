@@ -57,6 +57,15 @@ Estado: cerrada. Primero se recargó $11.000 por WhatsApp en la cuenta vinculada
 - Registrar confirmación o comprobante del administrador para finalizar; mantener casos dudosos en revisión manual sin repetir el descuento.
 - Entregable: retiro real comprobable sin ejecuciones duplicadas. Commit funcional.
 
+## Fase 5.1: conversación y seguridad del agente
+
+Estado: implementada. Los prompts de intención del cliente, decisión del administrador y ayuda al cliente se versionan con el código. El modelo entrega categorías estructuradas; las respuestas de ayuda y rechazo usan textos controlados por la aplicación. Se añadieron pruebas de mensajes adversariales y un aviso limitado para ráfagas de mensajes. La ejecución real de WebGun permanece sujeta a los modos de operación y a las validaciones existentes.
+
+- Dar un tono claro, cercano y breve a los mensajes sin alterar montos, estados ni datos de transferencia.
+- Tratar mensajes, citas y motivos como datos no confiables. Exigir evidencia directa de aprobación, verificar montos y conservar al administrador como responsable de cada decisión.
+- Limitar llamadas al modelo y respuestas durante ráfagas; probar inyecciones de prompt, aprobación ambigua y respuestas de rechazo.
+- Entregable: prompts versionados, controles deterministas, pruebas y guía operativa. Commit funcional.
+
 ## Fase 6: producción y operación
 
 - Contenerizar los componentes propios y configurar Evolution API y MySQL externo.
@@ -66,5 +75,4 @@ Estado: cerrada. Primero se recargó $11.000 por WhatsApp en la cuenta vinculada
 
 ## Dependencias por resolver
 
-- Inspección guiada de Webgun para retiros (fase 5).
 - Entorno de producción antes de activar los flujos correspondientes de forma permanente.

@@ -37,6 +37,7 @@ export class FlowService {
   private agent: IntentAgent
   private evolution: EvolutionClient
   private running = false
+  private inboundRate = new Map<string, { count: number; until: number }>()
 
   constructor(private config: AppConfig, private db: Database) {
     this.agent = new IntentAgent(config)
@@ -63,6 +64,16 @@ export class FlowService {
 
   async accept(message: Inbound): Promise<boolean> {
     if (!/^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(message.senderJid)) return false
+    const now = Date.now()
+    const rate = this.inboundRate.get(message.senderJid)
+    if (!rate && this.inboundRate.size >= 5000) {
+      for (const [jid, bucket] of this.inboundRate) if (bucket.until <= now) this.inboundRate.delete(jid)
+      if (this.inboundRate.size >= 5000) return false
+    }
+    const window = rate && rate.until > now ? rate : { count: 0, until: now + 60_000 }
+    if (window.count >= 30) return false
+    window.count += 1
+    this.inboundRate.set(message.senderJid, window)
     try {
       await this.db.insert(incomingMessages).values({ instance: message.instance, messageId: message.messageId,
         senderJid: message.senderJid, text: message.text, quotedMessageId: message.quotedMessageId,
@@ -127,7 +138,12 @@ export class FlowService {
     const recent = await this.db.select({ id: incomingMessages.id }).from(incomingMessages)
       .where(and(eq(incomingMessages.senderJid, message.senderJid),
         gt(incomingMessages.createdAt, new Date(Date.now() - 60_000)))).limit(10)
-    if (recent.length > 8) return
+    if (recent.length > 8) {
+      const window = Math.floor(Date.now() / 60_000)
+      await this.queue(`client:rate:${message.senderJid}:${window}`, message.senderJid,
+        'Recibí varios mensajes seguidos. Espera un minuto y vuelve a escribirme en un solo mensaje; así podré ayudarte sin perder los datos de tu solicitud.')
+      return
+    }
 
     const active = await this.pendingFor(message.senderJid)
     if (active?.status === 'collecting' && active.kind === 'recharge') {
@@ -143,18 +159,18 @@ export class FlowService {
       }
       if (!validAmount(amount)) {
         await this.queue(`client:recharge-amount:${message.id}`, message.senderJid,
-          `Para la recarga ${active.code}, dime el monto en pesos; por ejemplo «14 mil» o «14.000».${hasProof ? ' Ya guardé tu comprobante.' : ' Después envía el comprobante.'}`)
+          `Para seguir con la recarga ${active.code}, dime cuánto transferiste en pesos; puedes escribir «14 mil» o «14.000».${hasProof ? ' Ya recibí tu comprobante, no necesitas enviarlo otra vez.' : ' Luego envíame el comprobante.'}`)
         return
       }
       if (!hasProof) {
         await this.queue(`client:proof:${message.id}`, message.senderJid,
-          `Anoté ${money(amount)} para la recarga ${active.code}. Envíame una foto o archivo del comprobante de transferencia.`)
+          `Perfecto, anoté ${money(amount)} para la recarga ${active.code}. Ahora envíame una foto o archivo del comprobante de transferencia.`)
         return
       }
       await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       await this.queue(`client:proof-ok:${active.id}`, message.senderJid,
-        `Recibí el comprobante de la recarga ${active.code} por ${money(amount)}. Quedó pendiente de revisión del administrador.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando la recarga esté confirmada en WebGun.' : ' Esta fase es una simulación.'}`)
+        `Gracias, recibí el comprobante de la recarga ${active.code} por ${money(amount)}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en WebGun.' : ' Esta fase es una simulación.'}`)
       return
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
@@ -308,7 +324,7 @@ export class FlowService {
       nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
     if (intent.kind === 'registration') {
       await this.queue(`client:new:${id}`, message.senderJid,
-        `Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. Esperaremos la revisión del administrador.${this.registrationIsLive(message.senderJid) ? ' Te enviaré los datos de acceso cuando la cuenta esté creada y verificada.' : ' Esta fase es una simulación.'}`)
+        `¡Hola! Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. El administrador la revisará.${this.registrationIsLive(message.senderJid) ? ' Cuando la cuenta esté lista, te enviaré tus datos de acceso para que los guardes.' : ' Esta fase es una simulación.'}`)
     } else if (intent.kind === 'recharge') {
       const instructions = await this.transferInstructions()
       const proofReceived = message.mediaData ? await this.storeRechargeProof({ id, code: requestCode, assignedAdminId: null }, message) : false

@@ -133,8 +133,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     }
     const inbound = parseEvolutionWebhook(request.body, config.evolutionInstance)
     if (!inbound) return { accepted: false }
-    await flow.accept(inbound)
-    return { accepted: true }
+    return { accepted: await flow.accept(inbound) }
   })
 
   app.get('/api/admin/requests', async (request, reply) => {
