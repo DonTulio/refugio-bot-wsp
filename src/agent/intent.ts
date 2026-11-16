@@ -113,7 +113,8 @@ export class IntentAgent {
   }
 
   async helpMessage(text: string): Promise<string> {
-    const liveRegistration = this.config.webgunRegistrationMode === 'live'
+    const liveRegistration = this.config.webgunRegistrationMode === 'live' &&
+      this.config.webgunRegistrationAllowlist?.length === 0
     const fallback = `Hola. Puedo ayudarte a solicitar un registro, una recarga o un retiro. Dime qué necesitas y te guiaré. ${liveRegistration ? 'El registro se realiza tras la aprobación del administrador; recargas y retiros siguen en simulación.' : 'Por ahora las operaciones son simuladas.'}`
     if (!this.client) return fallback
     try {

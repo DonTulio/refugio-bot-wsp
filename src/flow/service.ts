@@ -6,6 +6,7 @@ import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requ
 import { IntentAgent } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
+import { registrationAllowed } from '../webgun/scope.js'
 
 const REMINDER_MS = 30 * 60 * 1000
 type Request = typeof requests.$inferSelect
@@ -33,6 +34,10 @@ export class FlowService {
   constructor(private config: AppConfig, private db: Database) {
     this.agent = new IntentAgent(config)
     this.evolution = new EvolutionClient(config)
+  }
+
+  private registrationIsLive(jid: string): boolean {
+    return registrationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, jid)
   }
 
   async accept(message: Inbound): Promise<boolean> {
@@ -150,7 +155,7 @@ export class FlowService {
       nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
     if (intent.kind === 'registration') {
       await this.queue(`client:new:${id}`, message.senderJid,
-        `Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. Esperaremos la revisión del administrador.${this.config.webgunRegistrationMode === 'live' ? ' Te enviaré los datos de acceso cuando la cuenta esté creada y verificada.' : ' Esta fase es una simulación.'}`)
+        `Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. Esperaremos la revisión del administrador.${this.registrationIsLive(message.senderJid) ? ' Te enviaré los datos de acceso cuando la cuenta esté creada y verificada.' : ' Esta fase es una simulación.'}`)
     } else if (intent.kind === 'recharge') {
       await this.queue(`client:new:${id}`, message.senderJid, `Para la recarga ${requestCode}, envíame una foto o archivo del comprobante de transferencia. El administrador revisará el monto. Esta fase es una simulación; aún no se entregan datos bancarios.`)
     } else {
@@ -201,7 +206,7 @@ export class FlowService {
       await tx.insert(auditEvents).values({ adminId, event: intent.decision === 'approve' ? 'request.approved' : 'request.rejected' })
       return true
     })
-    const realRegistration = target.kind === 'registration' && this.config.webgunRegistrationMode === 'live'
+    const realRegistration = target.kind === 'registration' && this.registrationIsLive(target.contactJid)
     await this.queue(`admin:decision:${message.id}`, message.senderJid, result
       ? `${target.code}: ${intent.decision === 'approve' ? `aprobada por ${money(amount)}` : 'rechazada'}. ${realRegistration && intent.decision === 'approve' ? 'Se iniciará la creación en Webgun y recibirás el resultado.' : realRegistration ? 'No se creará la cuenta.' : 'La operación real no se ejecuta en esta fase.'}`
       : `${target.code} ya fue resuelta; no se ejecutó de nuevo.`)
@@ -263,7 +268,7 @@ export class FlowService {
       if (!request.assignedAdminId) continue
       const jid = await this.adminJid(request.assignedAdminId)
       await this.queue(`admin:request:${request.id}:${jid}`, jid,
-        `${request.kind === 'registration' && this.config.webgunRegistrationMode === 'live' ? 'REGISTRO WEBGUN' : 'SIMULACIÓN'} · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\nMonto propuesto: ${money(request.requestedAmount)}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. Puedes decir «sí», cambiar el monto o rechazar con motivo.`, request.id)
+        `${request.kind === 'registration' && this.registrationIsLive(request.contactJid) ? 'REGISTRO WEBGUN' : 'SIMULACIÓN'} · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\nMonto propuesto: ${money(request.requestedAmount)}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. Puedes decir «sí», cambiar el monto o rechazar con motivo.`, request.id)
       if (request.kind === 'recharge' && request.hasProof) {
         await this.db.update(outgoingMessages).set({ recipientJid: jid }).where(eq(outgoingMessages.dedupeKey, `proof:${request.id}`))
       }
@@ -273,7 +278,7 @@ export class FlowService {
   private async finalizeDecisions() {
     const approved = await this.db.select().from(requests).where(eq(requests.status, 'approved')).limit(100)
     for (const request of approved) {
-      if (request.kind === 'registration' && this.config.webgunRegistrationMode === 'live') {
+      if (request.kind === 'registration' && this.registrationIsLive(request.contactJid)) {
         const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
         if (linked) {

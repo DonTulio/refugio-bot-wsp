@@ -1,4 +1,5 @@
 import 'dotenv/config'
+import { parseRegistrationAllowlist } from './webgun/scope.js'
 
 function required(name: string): string {
   const value = process.env[name]
@@ -55,6 +56,7 @@ export function loadConfig() {
     webgunRegistrationMode,
     webgunAccessOrigin,
     webgunMessageKey,
+    webgunRegistrationAllowlist: parseRegistrationAllowlist(process.env.WEBGUN_REGISTRATION_ALLOWLIST),
   }
 }
 

@@ -4,6 +4,7 @@ import type { Database } from '../db/client.js'
 import { admins, outgoingMessages, requests, webgunAccounts, webgunJobs } from '../db/schema.js'
 import { seal } from '../security/sealed.js'
 import { createWebgunAccount, type RegistrationResult } from './browser.js'
+import { registrationAllowed } from './scope.js'
 
 type Job = typeof webgunJobs.$inferSelect
 type Request = typeof requests.$inferSelect
@@ -75,6 +76,7 @@ export class WebgunWorker {
   private async process(job: Job): Promise<void> {
     const [request] = await this.db.select().from(requests).where(eq(requests.id, job.requestId)).limit(1)
     if (!request || request.kind !== 'registration' || request.status !== 'processing' ||
+        !registrationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, request.contactJid) ||
         !request.approvedAmount || request.approvedAmount <= 0) {
       await this.markReview(job.requestId, 'REQUEST_INVALID')
       return

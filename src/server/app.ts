@@ -205,6 +205,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     if (!admin) return
     const [record] = await db.select({ username: admins.username, whatsappJid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
     return { ...record, whatsappMode: config.whatsappMode, webgunRegistrationMode: config.webgunRegistrationMode,
+      webgunRegistrationRestricted: config.webgunRegistrationAllowlist.length > 0,
       agentEnabled: !!config.openaiApiKey, model: config.openaiModel }
   })
 

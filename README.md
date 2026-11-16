@@ -61,6 +61,8 @@ En `.env` local, configurar `WEBGUN_URL`, `WEBGUN_USERNAME`, `WEBGUN_PASSWORD`, 
 
 Aplicar la migración `0002` antes de usar el worker. El modo predeterminado `WEBGUN_REGISTRATION_MODE=off` mantiene las operaciones simuladas. Para activar registros reales en un entorno autorizado, cambiarlo a `live` y levantar juntos `app` y `webgun-worker` con los perfiles `app` y `webgun`. La cuenta Webgun queda vinculada de forma única al WhatsApp del cliente; la web administrativa muestra el número de cuenta. El mensaje con contraseña y enlace se guarda cifrado mientras está pendiente y se elimina de la cola tras enviarse. Si un envío falla, el administrador puede reintentarlo desde el panel.
 
+Para permitir una sola cuenta de prueba, definir también `WEBGUN_REGISTRATION_ALLOWLIST` con el número de WhatsApp autorizado, incluido el código de país. El filtro se aplica tanto al flujo de aprobación como al worker. Los demás registros permanecen simulados. Después de la prueba, volver a `WEBGUN_REGISTRATION_MODE=off` y detener `webgun-worker`.
+
 ```bash
 docker compose --env-file .env --env-file .env.evolution -f compose.yaml -f compose.evolution.yaml --profile app --profile webgun up -d --build app webgun-worker
 ```
