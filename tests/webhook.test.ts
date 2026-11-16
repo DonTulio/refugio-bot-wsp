@@ -21,11 +21,12 @@ test('outgoing echoes, other instances and group messages are ignored', () => {
 test('image payload removes data URL prefix before forwarding', () => {
   const result = parseEvolutionWebhook({ instance: 'refugio', data: {
     key: { remoteJid: '56912345678@s.whatsapp.net', fromMe: false, id: 'img-1' },
-    message: { imageMessage: { mimetype: 'image/png', caption: 'comprobante' } },
+    message: { imageMessage: { mimetype: 'image/png', caption: 'quiero cargar 14 mil' } },
     base64: 'data:image/png;base64,dGVzdA==',
   } }, 'refugio')
   assert.equal(result?.mediaData, 'dGVzdA==')
   assert.equal(result?.mediaMime, 'image/png')
+  assert.equal(result?.text, 'quiero cargar 14 mil')
 })
 
 test('quoted replies use the contextInfo field supplied by Evolution', () => {

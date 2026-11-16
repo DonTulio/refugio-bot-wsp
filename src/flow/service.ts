@@ -90,6 +90,32 @@ export class FlowService {
     return kind ? active.find(request => request.kind === kind) : active[0]
   }
 
+  private async storeRechargeProof(request: Pick<Request, 'id' | 'code' | 'assignedAdminId'>, message: Incoming): Promise<boolean> {
+    if (!message.mediaData || !message.mediaMime) return false
+    if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(message.mediaMime)) {
+      await this.queue(`client:proof-type:${message.id}`, message.senderJid,
+        'El comprobante debe ser una imagen JPG, PNG, WebP o un PDF. Envíalo nuevamente.')
+      return false
+    }
+    let mediaData = message.mediaData
+    let mediaMime = message.mediaMime
+    if (mediaData.startsWith('{') && this.config.whatsappMode === 'evolution') {
+      const retrieved = await this.evolution.getMedia(JSON.parse(mediaData) as Record<string, unknown>)
+      mediaData = retrieved.base64
+      mediaMime = retrieved.mimetype
+    }
+    if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(mediaMime) || mediaData.length > 4_000_000) {
+      await this.queue(`client:proof-invalid:${message.id}`, message.senderJid,
+        'No pude aceptar ese archivo como comprobante. Envíame una imagen JPG, PNG, WebP o un PDF de menor tamaño.')
+      return false
+    }
+    await this.queue(`proof:${request.id}`, request.assignedAdminId ? await this.adminJid(request.assignedAdminId) : 'UNASSIGNED',
+      `Comprobante de solicitud ${request.code}`, request.id, mediaData, mediaMime)
+    await this.db.update(requests).set({ hasProof: 1, updatedAt: new Date() })
+      .where(and(eq(requests.id, request.id), eq(requests.status, 'collecting')))
+    return true
+  }
+
   private async receiveClient(message: Incoming) {
     await this.ensureContact(message.senderJid)
     const recent = await this.db.select({ id: incomingMessages.id }).from(incomingMessages)
@@ -99,43 +125,30 @@ export class FlowService {
 
     const active = await this.pendingFor(message.senderJid)
     if (active?.status === 'collecting' && active.kind === 'recharge') {
-      if (!validAmount(active.requestedAmount)) {
-        const amount = rechargeAmount(message.text ?? '')
-        if (!validAmount(amount)) {
-          await this.queue(`client:recharge-amount:${message.id}`, message.senderJid,
-            `Para la recarga ${active.code}, dime primero el monto en pesos. Después envía la foto o el archivo del comprobante.`)
-          return
-        }
+      const amount = validAmount(active.requestedAmount) ? active.requestedAmount : rechargeAmount(message.text ?? '')
+      if (validAmount(amount) && !validAmount(active.requestedAmount)) {
         await this.db.update(requests).set({ requestedAmount: amount, updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting'), isNull(requests.requestedAmount)))
-        if (!message.mediaData) {
-          await this.queue(`client:recharge-proof:${message.id}`, message.senderJid,
-            `Anoté ${money(amount)} para la recarga ${active.code}. Envíame ahora una foto o archivo del comprobante de transferencia.`)
-          return
-        }
       }
-      if (!message.mediaData || !message.mediaMime) {
-        await this.queue(`client:proof:${message.id}`, message.senderJid, `Para la recarga ${active.code}, envía una foto o archivo del comprobante.`)
+      let hasProof = !!active.hasProof
+      if (message.mediaData && !hasProof) {
+        hasProof = await this.storeRechargeProof(active, message)
+        if (!hasProof) return
+      }
+      if (!validAmount(amount)) {
+        await this.queue(`client:recharge-amount:${message.id}`, message.senderJid,
+          `Para la recarga ${active.code}, dime el monto en pesos; por ejemplo «14 mil» o «14.000».${hasProof ? ' Ya guardé tu comprobante.' : ' Después envía el comprobante.'}`)
         return
       }
-      if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(message.mediaMime)) {
-        await this.queue(`client:proof-type:${message.id}`, message.senderJid, 'El comprobante debe ser una imagen JPG, PNG, WebP o un PDF. Envíalo nuevamente.')
+      if (!hasProof) {
+        await this.queue(`client:proof:${message.id}`, message.senderJid,
+          `Anoté ${money(amount)} para la recarga ${active.code}. Envíame una foto o archivo del comprobante de transferencia.`)
         return
       }
-      let mediaData = message.mediaData
-      let mediaMime = message.mediaMime
-      if (mediaData.startsWith('{') && this.config.whatsappMode === 'evolution') {
-        const retrieved = await this.evolution.getMedia(JSON.parse(mediaData) as Record<string, unknown>)
-        mediaData = retrieved.base64
-        mediaMime = retrieved.mimetype
-      }
-      if (mediaData.length > 4_000_000) throw new Error('Comprobante demasiado grande')
-      await this.queue(`proof:${active.id}`, active.assignedAdminId ? await this.adminJid(active.assignedAdminId) : 'UNASSIGNED',
-        `Comprobante de solicitud ${active.code}`, active.id, mediaData, mediaMime)
       await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       await this.queue(`client:proof-ok:${active.id}`, message.senderJid,
-        `Recibí el comprobante de la recarga ${active.code}. Quedó pendiente de revisión del administrador.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando la recarga esté confirmada en WebGun.' : ' Esta fase es una simulación.'}`)
+        `Recibí el comprobante de la recarga ${active.code} por ${money(amount)}. Quedó pendiente de revisión del administrador.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando la recarga esté confirmada en WebGun.' : ' Esta fase es una simulación.'}`)
       return
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
@@ -150,10 +163,6 @@ export class FlowService {
       return
     }
 
-    if (message.mediaData) {
-      await this.queue(`client:media-unmatched:${message.id}`, message.senderJid, 'Recibí el archivo. Para una recarga, primero indícame que deseas recargar y el monto aproximado.')
-      return
-    }
     if (active) {
       const stage = active.status === 'collecting' ? 'esperando información'
         : active.status === 'processing' ? 'en proceso en WebGun' : 'pendiente de revisión'
@@ -162,7 +171,9 @@ export class FlowService {
     }
     const intent = await this.agent.clientIntent(message.text ?? '')
     if (intent.kind === 'other') {
-      await this.queue(`client:help:${message.id}`, message.senderJid, await this.agent.helpMessage(message.text ?? ''))
+      await this.queue(`client:help:${message.id}`, message.senderJid, message.mediaData
+        ? 'Recibí la imagen, pero no pude identificar qué operación necesitas. Si es una recarga, escribe en el texto de la foto «quiero recargar 14 mil».'
+        : await this.agent.helpMessage(message.text ?? ''))
       return
     }
     if (intent.kind === 'registration') {
@@ -197,7 +208,9 @@ export class FlowService {
       await this.queue(`client:min:${message.id}`, message.senderJid, 'Para solicitar un retiro, indícame un monto desde $10.001. En esta fase todavía no se consulta el saldo de Webgun.')
       return
     }
-    const amount = intent.kind === 'registration' ? 5000 : validAmount(intent.amount) ? intent.amount : null
+    const amount = intent.kind === 'registration' ? 5000
+      : intent.kind === 'recharge' ? rechargeAmount(message.text ?? '')
+        : validAmount(intent.amount) ? intent.amount : null
     const status = intent.kind === 'registration' ? 'awaiting_approval' : 'collecting'
     const id = randomUUID()
     const requestCode = code()
@@ -209,8 +222,17 @@ export class FlowService {
         `Recibí tu solicitud de registro ${requestCode}. El saldo de bienvenida propuesto es ${money(amount)}. Esperaremos la revisión del administrador.${this.registrationIsLive(message.senderJid) ? ' Te enviaré los datos de acceso cuando la cuenta esté creada y verificada.' : ' Esta fase es una simulación.'}`)
     } else if (intent.kind === 'recharge') {
       const instructions = await this.transferInstructions()
+      const proofReceived = message.mediaData ? await this.storeRechargeProof({ id, code: requestCode, assignedAdminId: null }, message) : false
+      if (message.mediaData && !proofReceived) return
+      if (proofReceived && validAmount(amount)) {
+        await this.db.update(requests).set({ status: 'awaiting_approval',
+          nextReminderAt: new Date(Date.now() + REMINDER_MS), updatedAt: new Date() })
+          .where(and(eq(requests.id, id), eq(requests.status, 'collecting')))
+      }
       await this.queue(`client:new:${id}`, message.senderJid,
-        `Recarga ${requestCode}. Datos para transferir:\n${instructions}\n${validAmount(amount) ? `Monto informado: ${money(amount)}.` : 'Indícame el monto que deseas recargar en pesos.'} Envíame una foto o archivo del comprobante; el administrador revisará la operación.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`)
+        proofReceived
+          ? `Recarga ${requestCode}: recibí tu comprobante.${validAmount(amount) ? ` Monto informado: ${money(amount)}. Quedó pendiente de revisión del administrador.` : ' Dime el monto en pesos, por ejemplo «14 mil» o «14.000»; ya guardé la foto.'}${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`
+          : `Recarga ${requestCode}. Datos para transferir:\n${instructions}\n${validAmount(amount) ? `Monto informado: ${money(amount)}.` : 'Indícame el monto en pesos; por ejemplo «14 mil» o «14.000».'} Envíame una foto o archivo del comprobante; el administrador revisará la operación.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`)
     } else {
       await this.queue(`client:new:${id}`, message.senderJid, `Para el retiro ${requestCode} por ${money(amount)}, escribe tus datos de cuenta de destino en un solo mensaje. Esta fase es una simulación.`)
     }

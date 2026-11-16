@@ -77,6 +77,8 @@ Aplicar la migración `0003` antes de arrancar la versión nueva. En la web admi
 
 La fase se verificó con una recarga real de prueba por $14.000: comprobante, aprobación, modal de WebGun, saldo de $5.000 a $19.000 y avisos por WhatsApp recibidos. Al terminar se apagó el modo real y se detuvo el worker. Para nuevas pruebas, activar `live` solo para el WhatsApp seleccionado y confirmar la transferencia antes de aprobar.
 
+El cliente puede iniciar una recarga con la foto del comprobante y un texto como «quiero cargar 14 mil» en el mismo mensaje. También se reconocen «14.000», «14 lucas», «14k» y la errata frecuente «14 mio». Si llega la foto sin monto, se conserva y se pide solo el monto; si llega el monto sin foto, se pide solo el comprobante. En ningún caso se ejecuta WebGun sin aprobación del administrador.
+
 No ejecutar migraciones simultáneas desde varias réplicas. Guardar una copia de seguridad de la base antes de migraciones de producción. El proceso cierra el servidor y el pool MySQL al recibir SIGTERM o SIGINT.
 
 ## Acceso y datos

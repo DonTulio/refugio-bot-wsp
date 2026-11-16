@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { IntentAgent } from '../src/agent/intent.js'
+import { IntentAgent, amountsIn } from '../src/agent/intent.js'
 import type { AppConfig } from '../src/config.js'
 
 const agent = new IntentAgent({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna' } as AppConfig)
@@ -30,6 +30,12 @@ test('explicit administrator amount can override the proposed amount', async () 
 test('customer intent extracts only explicit amounts', async () => {
   assert.deepEqual(await agent.clientIntent('transferí $20.000'), { kind: 'recharge', amount: 20000 })
   assert.deepEqual(await agent.clientIntent('quiero registrarme'), { kind: 'registration', amount: null })
+  assert.deepEqual(await agent.clientIntent('quiero cargar 14 mil'), { kind: 'recharge', amount: 14000 })
+  assert.deepEqual(await agent.clientIntent('Quiero recargar 14 mio'), { kind: 'recharge', amount: 14000 })
+  assert.deepEqual(amountsIn('cargué 14 lucas'), [14000])
+  assert.deepEqual(amountsIn('recargué 14k'), [14000])
+  assert.deepEqual(amountsIn('recargué 14.000'), [14000])
+  assert.deepEqual(amountsIn('recargué 14.5 mil'), [])
 })
 
 test('clear intent to play starts registration without relying on the model', async () => {
@@ -38,4 +44,5 @@ test('clear intent to play starts registration without relying on the model', as
   assert.equal((await withApiKey.clientIntent('me gustaría empezar a jugar')).kind, 'registration')
   assert.equal((await agent.clientIntent('quiero recargar para jugar')).kind, 'recharge')
   assert.equal((await agent.clientIntent('ya no quiero jugar')).kind, 'other')
+  assert.deepEqual(await withApiKey.clientIntent('quiero cargar 14 mil'), { kind: 'recharge', amount: 14000 })
 })

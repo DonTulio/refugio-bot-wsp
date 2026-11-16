@@ -5,13 +5,17 @@ export type ClientIntent = { kind: 'registration' | 'recharge' | 'withdrawal' | 
 export type AdminIntent = { decision: 'approve' | 'reject' | 'unclear'; amount: number | null; reason: string }
 
 export function amountsIn(text: string): number[] {
-  const matches = text.match(/\$?\b(?:\d{1,3}(?:[.,]\d{3})+|\d{4,15})\b/g) ?? []
-  return matches.map(value => Number(value.replace(/[^\d]/g, ''))).filter(value => Number.isSafeInteger(value) && value > 0)
+  const normalized = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  const matches = normalized.matchAll(/(?<![\d.,])\$?(\d{1,3}(?:[.,]\d{3})+|\d{4,15}|\d{1,3}\s*(?:mil|mio|mios|lucas?|k)\b)/g)
+  return [...matches].map(([, value]) => {
+    const shorthand = value.match(/^(\d{1,3})\s*(?:mil|mio|mios|lucas?|k)\b/)
+    return shorthand ? Number(shorthand[1]) * 1000 : Number(value.replace(/[^\d]/g, ''))
+  }).filter(value => Number.isSafeInteger(value) && value > 0)
 }
 
 function wantsToPlay(text: string): boolean {
   const lower = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-  if (/\b(?:retir|sacar|girar|recarg|transfer|deposit|abon)\w*/.test(lower)) return false
+  if (/\b(?:retir|sacar|girar|recarg|carg|transfer|deposit|abon)\w*/.test(lower)) return false
   if (/\b(?:no quiero|ya no|dejar de|deje de)\b.{0,30}\b(?:jugar|participar|apostar)\b/.test(lower)) return false
   return /\b(?:quiero|quisiera|deseo|necesito|gustaria|empezar|comenzar|puedo|como)\b.{0,50}\b(?:jugar|participar|apostar)\b/.test(lower)
     || /^(?:hola[,! ]*)?(?:jugar|participar|apostar)[.!?]*$/.test(lower.trim())
@@ -20,7 +24,7 @@ function wantsToPlay(text: string): boolean {
 function fallbackClient(text: string): ClientIntent {
   const lower = text.toLocaleLowerCase('es')
   const kind = /retir|sacar|girar/.test(lower) ? 'withdrawal'
-    : /recarg|transfer|deposit|abon/.test(lower) ? 'recharge'
+    : /recarg|carg|transfer|deposit|abon/.test(lower) ? 'recharge'
       : /registr|crear|nueva cuenta|abrir cuenta/.test(lower) || wantsToPlay(text) ? 'registration' : 'other'
   return { kind, amount: amountsIn(text)[0] ?? null }
 }
@@ -70,6 +74,7 @@ export class IntentAgent {
   async clientIntent(text: string): Promise<ClientIntent> {
     const fallback = fallbackClient(text)
     if (wantsToPlay(text)) return { kind: 'registration', amount: fallback.amount }
+    if (fallback.kind === 'recharge') return fallback
     if (!this.client) return fallback
     try {
       const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
