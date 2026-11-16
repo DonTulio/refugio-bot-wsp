@@ -51,6 +51,8 @@ Los mensajes entrantes se deduplican por instancia e ID. Las respuestas del admi
 
 Las respuestas breves e inequívocas del administrador, como «sí», «Ok», «rechazo» y «sí, con 10000», se interpretan directamente para que no dependan de la disponibilidad o variación del modelo. Las respuestas con observaciones siguen pasando por el agente y por las validaciones de monto y estado.
 
+«Quiero jugar», «empezar a jugar» y expresiones equivalentes abren una solicitud de registro si el WhatsApp no tiene cuenta vinculada. Si ya la tiene, el bot informa el número de cuenta y ofrece recarga o retiro. Una petición explícita de recarga o retiro conserva esa intención aunque mencione jugar.
+
 ## Registro Webgun (fase 3)
 
 El worker usa Playwright 1.64.1 y Chromium dentro de la imagen oficial `mcr.microsoft.com/playwright:v1.64.1-noble`. El formulario de creación se encuentra dentro del iframe WebGun y solo solicita el monto. Tras pulsar «Crear», el worker comprueba que el modal muestre usuario numérico, contraseña, monto exacto y un enlace HTTPS bajo `WEBGUN_ACCESS_ORIGIN`. Abre una sesión nueva para cada operación y cierra el navegador al terminar.

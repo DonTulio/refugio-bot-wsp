@@ -23,6 +23,7 @@ Un administrador humano debe aprobar cada operación por WhatsApp. La aprobació
 ## Identidad y registro
 
 - Cada número de WhatsApp corresponde a una cuenta Webgun nueva. Un número que ya tiene cuenta conserva esa vinculación al volver a escribir.
+- Mensajes como «quiero jugar» o «quiero empezar a jugar» se tratan como intención de registro para números sin cuenta. Si el número ya está vinculado, el bot informa la cuenta existente y ofrece recarga o retiro, sin crear otra.
 - El registro requiere aprobación de un administrador.
 - Al crear el usuario en Webgun se asigna un saldo de bienvenida de 5.000, inicialmente. El administrador puede indicar otro monto al aprobar. Este saldo es independiente de las recargas.
 - Webgun devuelve usuario, contraseña y un enlace de acceso inmediato. El bot entrega esos datos al cliente y le indica que guarde sus credenciales.

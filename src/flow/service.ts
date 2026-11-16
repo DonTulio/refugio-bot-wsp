@@ -133,7 +133,7 @@ export class FlowService {
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (linked) {
         await this.queue(`client:linked:${message.id}`, message.senderJid,
-          `Este WhatsApp ya está vinculado a la cuenta Webgun ${linked.user}. Guarda las credenciales que recibiste al registrarte.`)
+          `Este WhatsApp ya está vinculado a la cuenta Webgun ${linked.user}. Para seguir jugando, dime si quieres hacer una recarga o solicitar un retiro; así te guiaré con esa operación.`)
         return
       }
     }

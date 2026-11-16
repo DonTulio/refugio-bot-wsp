@@ -31,3 +31,11 @@ test('customer intent extracts only explicit amounts', async () => {
   assert.deepEqual(await agent.clientIntent('transferí $20.000'), { kind: 'recharge', amount: 20000 })
   assert.deepEqual(await agent.clientIntent('quiero registrarme'), { kind: 'registration', amount: null })
 })
+
+test('clear intent to play starts registration without relying on the model', async () => {
+  const withApiKey = new IntentAgent({ openaiApiKey: 'test-key', openaiModel: 'gpt-6-luna' } as AppConfig)
+  assert.equal((await withApiKey.clientIntent('hola quiero jugar')).kind, 'registration')
+  assert.equal((await withApiKey.clientIntent('me gustaría empezar a jugar')).kind, 'registration')
+  assert.equal((await agent.clientIntent('quiero recargar para jugar')).kind, 'recharge')
+  assert.equal((await agent.clientIntent('ya no quiero jugar')).kind, 'other')
+})
