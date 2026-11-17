@@ -1,11 +1,18 @@
-# Copiar a un sitio de Nginx del servidor 1, reemplazar dominio, certificado y CIDR.
+# Fase final, después de obtener el certificado con Certbot webroot.
 # Este archivo se incluye dentro del bloque http de nginx.conf.
 limit_req_zone $binary_remote_addr zone=refugio_qa_login:10m rate=5r/m;
 
 server {
     listen 80;
     server_name qa.example.com;
-    return 301 https://qa.example.com$request_uri;
+
+    # Mantener HTTP-01 disponible para renovaciones de Certbot.
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 301 https://qa.example.com$request_uri; }
 }
 
 server {

@@ -1,65 +1,86 @@
-# Despliegue QA (servidor 1 + MySQL en servidor 2)
+# Despliegue QA: servidor 1 con Docker y Nginx; servidor 2 con MySQL
 
-Esta rama usa `compose.qa.yaml` junto con `compose.evolution.yaml`. No uses `compose.yaml` en QA: ese archivo crea MySQL local y fija `DATABASE_URL` al servicio `mysql`.
+La rama `qa` usa `compose.qa.yaml` junto con `compose.evolution.yaml`. No combines `compose.qa.yaml` con `compose.yaml`: este último crea MySQL local. El ZIP contiene únicamente fuentes, Dockerfiles, Compose, guías, plantillas de Nginx y el script de preparación. **No contiene secretos, archivos `.env` reales, certificados ni dependencias instaladas.**
 
-## Antes de arrancar
+## 1. Crear y trasladar el paquete
 
-1. En el servidor 2, habilita MySQL con TLS y un certificado cuyo nombre coincida con el host de `DATABASE_URL`. Crea una base y un usuario exclusivos para QA. Permite TCP 3306 **solo** desde el servidor 1 en el firewall y en las concesiones de MySQL. Haz copia de seguridad antes de aplicar migraciones.
-2. En el servidor 1, copia `.env.qa.example` a `.env.qa`, ajusta `DATABASE_URL`, `MYSQL_CA_HOST_FILE`, `SESSION_SECRET` y el resto de valores para QA. Copia `.env.evolution.example` a `.env.evolution` y define claves aleatorias. Ambos archivos reales están ignorados por Git; protégelos con `chmod 600`. Si la contraseña de MySQL contiene caracteres reservados de URL, codifícalos en `DATABASE_URL`.
-   El certificado CA no contiene secretos; debe poder leerlo el usuario de la app y el del worker dentro de los contenedores (por ejemplo, modo `0644` en el host).
-3. Mantén `WEBGUN_*_MODE=off` hasta autorizar operaciones reales. `WHATSAPP_MODE=evolution` y `ALLOW_SIMULATION_WHATSAPP=true` habilitan el canal real con operaciones WebGun simuladas.
-4. Sustituye en `deploy/nginx/qa.conf.example` el dominio, las rutas del certificado y el CIDR de la VPN o de los QAs. La red `192.0.2.0/24` es solo un ejemplo documental y debe reemplazarse. No publiques directamente los puertos 3000, 8080 ni 3306.
+En la rama `qa` del equipo de desarrollo:
 
-Usa siempre los dos archivos Compose juntos:
+```sh
+python3 scripts/qa_setup.py bundle
+```
+
+El script imprime la ruta del ZIP y su SHA-256. Copia ese ZIP al servidor 1 por el canal seguro disponible, verifica el hash allí y extráelo en un directorio propio. El contenido queda bajo `refugio-qa/`. El servidor 1 necesita Docker, Compose, Python 3 y Nginx; no necesita Node.js en el host.
+
+## 2. Preparar MySQL y generar los archivos locales
+
+En el servidor 2, habilita MySQL con TLS y certificado cuyo nombre coincida con el host de `DATABASE_URL`. Usa una base y un usuario exclusivos de QA. Autoriza TCP 3306 solo desde el servidor 1 mediante firewall y permisos de MySQL. Guarda una copia de seguridad antes de migrar.
+
+En el servidor 1, coloca el certificado CA de MySQL fuera del directorio del proyecto. El certificado CA no es secreto y debe ser legible por los usuarios de los contenedores (por ejemplo, modo `0644`); Compose lo montará de solo lectura. Desde el directorio extraído:
+
+```sh
+python3 scripts/qa_setup.py configure
+```
+
+El script pide dominio QA, IPs o redes autorizadas, conexión MySQL, ruta del CA y una clave OpenAI opcional. La contraseña MySQL y la clave OpenAI se leen sin mostrarlas. Genera aleatoriamente `SESSION_SECRET`, `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET`. Crea `.env.qa` y `.env.evolution` con modo `0600`, además de `deploy/nginx/qa.http.conf` y `deploy/nginx/qa.conf`. Rechaza sobrescribir archivos existentes. No vuelvas a incluir estos cuatro archivos generados en el ZIP.
+
+`WEBGUN_*_MODE=off` deja las operaciones WebGun simuladas. El canal de WhatsApp usa Evolution y exige `ALLOW_SIMULATION_WHATSAPP=true`. Activa operaciones reales solo después de la autorización específica y con allowlist.
+
+## 3. Instalar Nginx HTTP solo para Certbot
+
+`qa.http.conf` atiende **únicamente** `/.well-known/acme-challenge/`; cualquier otra ruta responde 404. No expone la web ni el login por HTTP. El dominio debe resolver al servidor 1 y el puerto 80 debe ser accesible para la validación HTTP-01 de Let's Encrypt.
+
+```sh
+sudo mkdir -p /var/www/letsencrypt/.well-known/acme-challenge
+sudo install -m 644 deploy/nginx/qa.http.conf /etc/nginx/sites-available/refugio-qa.conf
+sudo ln -s /etc/nginx/sites-available/refugio-qa.conf /etc/nginx/sites-enabled/refugio-qa.conf
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot certonly --webroot -w /var/www/letsencrypt -d TU_DOMINIO_QA
+```
+
+Si ya existe el enlace en `sites-enabled`, no lo crees de nuevo. Si hay otro sitio Nginx para ese mismo dominio, resuelve el conflicto antes de recargar. Si el dominio solo existe en la intranet o el puerto 80 no puede recibir validaciones públicas, usa un desafío DNS-01 de Certbot en lugar de webroot.
+
+Después de emitir el certificado, instala la configuración final. Esta mantiene el desafío HTTP para renovaciones y redirige el resto de HTTP a HTTPS. El sitio HTTPS restringe IPs, limita intentos de login y tamaño de peticiones, bloquea el webhook y readiness externos, y conserva los encabezados seguros hacia Fastify.
+
+```sh
+sudo install -m 644 deploy/nginx/qa.conf /etc/nginx/sites-available/refugio-qa.conf
+sudo install -m 755 deploy/nginx/reload-nginx.sh /etc/letsencrypt/renewal-hooks/deploy/reload-refugio-qa.sh
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+El hook recarga Nginx cuando Certbot renueva el certificado. El webhook de Evolution sigue entrando directamente por Docker a `http://app:3000/api/webhooks/evolution`, sin pasar por Nginx. Los puertos 3000 y 8080 solo se publican en loopback; no publiques MySQL en el servidor 1.
+
+## 4. Crear la red y fijar la IP del proxy
+
+Inicia Evolution y sus almacenes para crear la red Docker. El script usa de momento `TRUSTED_PROXY_IP=127.0.0.1` si la red aún no existe; ese valor no confía en el proxy real y es seguro para el arranque inicial.
 
 ```sh
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml config --services
-```
-
-La salida debe listar `app`, `evolution`, `evolution-db` y `evolution-redis`, y **no** `mysql`. El perfil `webgun` añade `webgun-worker` solo cuando se solicite.
-
-## Red y proxy de confianza
-
-Levanta primero Evolution y sus almacenes para crear la red Docker de QA:
-
-```sh
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml up -d evolution
-
-docker network inspect refugio-qa_qa_app --format '{{(index .IPAM.Config 0).Gateway}}'
+python3 scripts/qa_setup.py proxy-ip
 ```
 
-Escribe esa IP exacta en `TRUSTED_PROXY_IP` de `.env.qa` antes de arrancar `app`. Comprueba en el servidor 1 que Nginx llega a `127.0.0.1:3000`; el puerto Docker permanece ligado a loopback. Nginx **sobrescribe** `X-Forwarded-For` con `$remote_addr`, y Fastify solo lo acepta cuando la conexión viene de `TRUSTED_PROXY_IP`. Si cambias las redes de Docker, vuelve a comprobar el gateway y actualiza el valor.
+Comprueba que `config --services` no liste `mysql`. `proxy-ip` lee el gateway real de `refugio-qa_qa_app` y actualiza `.env.qa` sin revelar sus secretos. Ejecútalo de nuevo si se recrea la red. Nginx reemplaza cualquier `X-Forwarded-For` recibido por la IP de la conexión; Fastify solo acepta ese encabezado si la petición viene desde la IP configurada. El login conserva su límite por cliente.
 
-Instala la configuración de Nginx desde `deploy/nginx/qa.conf.example` como sitio del servidor 1. Comprueba y recarga con `sudo nginx -t` y `sudo systemctl reload nginx`. El certificado HTTPS y la restricción por VPN/IP son obligatorios para el sitio QA. Si otro proxy se sitúa delante de Nginx, configura sus IPs de confianza en Nginx antes de usar `$remote_addr` para restringir QAs.
-
-## Base, administrador y aplicación
-
-Construye la imagen y aplica migraciones una sola vez, antes de iniciar la app:
+## 5. Construir, migrar y arrancar
 
 ```sh
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml build app
-
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps app node dist/db/migrate.js
 ```
 
-Crea un administrador de QA y vincula su WhatsApp con el comando interactivo, sustituyendo el número de ejemplo:
+Crea un administrador con contraseña interactiva y vincula su número de WhatsApp, sustituyendo el número de ejemplo:
 
 ```sh
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps -it app node dist/scripts/create-admin.js qa_admin 56912345678
 ```
 
-Luego inicia la app y configura el webhook interno:
+Arranca la app y configura el webhook interno:
 
 ```sh
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml up -d app
-
 docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps app node dist/scripts/configure-evolution-webhook.js
-
 curl --fail http://127.0.0.1:3000/api/health/ready
 ```
 
-El webhook de Evolution usa `http://app:3000/api/webhooks/evolution` dentro de Docker; Nginx bloquea esa ruta desde el sitio QA. Comprueba HTTPS y el inicio de sesión desde una IP autorizada, y confirma que una IP no autorizada reciba 403. El endpoint de readiness queda accesible solo por loopback en el servidor 1.
-
-## TLS de MySQL
-
-`compose.qa.yaml` fuerza `DATABASE_SSL=true`, verifica el certificado y monta `MYSQL_CA_HOST_FILE` de solo lectura en app y worker. Puedes usar el certificado de la CA privada de MySQL o un bundle de CA del servidor 1 si el certificado es de una CA reconocida. No desactives la verificación de certificados para sortear errores de conexión. Tanto el servidor 1 como el servidor 2 necesitan ruta y reglas de firewall que permitan la conexión.
+Comprueba que el sitio HTTPS funciona desde una IP autorizada y que una IP no autorizada recibe 403. El perfil `webgun` incorpora el worker solo cuando se habilite una operación real y se configuren sus credenciales. `compose.qa.yaml` fuerza TLS para MySQL y valida su certificado con el CA montado; no desactives esa verificación para resolver un error de conexión.

@@ -1,0 +1,13 @@
+# Fase inicial de Certbot: HTTP solo para ACME. No expone la app.
+server {
+    listen 80;
+    server_name qa.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / { return 404; }
+}

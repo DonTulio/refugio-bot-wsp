@@ -35,7 +35,7 @@ El primer administrador también puede crearse desde la imagen con `node dist/sc
 
 ## Entorno QA en dos servidores
 
-La rama `qa` tiene una configuración separada para app y Evolution en el servidor 1, MySQL con TLS en el servidor 2 y Nginx del host como proxy HTTPS. Consulta [deploy/QA.md](deploy/QA.md); `compose.qa.yaml` no crea MySQL local. `main` conserva el flujo de desarrollo.
+La rama `qa` tiene una configuración separada para app y Evolution en el servidor 1, MySQL con TLS en el servidor 2 y Nginx del host como proxy HTTPS. `python3 scripts/qa_setup.py bundle` crea un ZIP mínimo sin secretos; en el servidor, `python3 scripts/qa_setup.py configure` genera los archivos de entorno y Nginx. Consulta [deploy/QA.md](deploy/QA.md) para el inicio HTTP de Certbot y el paso a HTTPS. `compose.qa.yaml` no crea MySQL local. `main` conserva el flujo de desarrollo.
 
 ## Evolution API y agente
 

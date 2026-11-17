@@ -8,3 +8,8 @@ web/dist/
 !.env.qa.example
 *.log
 coverage/
+/refugio-qa-*.zip
+/deploy/nginx/qa.http.conf
+/deploy/nginx/qa.conf
+__pycache__/
+*.pyc
