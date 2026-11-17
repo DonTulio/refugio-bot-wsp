@@ -18,6 +18,10 @@ export const clientCases: { text: string; expected: ClientIntent }[] = [
 
 export const adminCases: { text: string; expected: AdminIntent }[] = [
   ['Sí','approve',null,''], ['Ok','approve',null,''], ['Apruebo 6.000','approve',6000,''],
+  ['Correcto, con 6 mil de saldo','approve',6000,''],
+  ['Correcto con $6.000 de saldo','approve',6000,''],
+  ['¿Correcto con 6 mil de saldo?','unclear',null,''],
+  ['Correcto, con 6 mil de saldo, pero no apruebo','unclear',null,''],
   ['Aprueba por $6000','approve',6000,''], ['Aprobar con 6k','approve',6000,''], ['Apruebo con 6 lucas','approve',6000,''],
   ['Apruebo por seis mil','approve',6000,''], ['Apruebo 5.000\nPerdón, 6.000','approve',6000,''],
   ['No','reject',null,'No'], ['Rechazo: comprobante ilegible','reject',null,'Rechazo: comprobante ilegible'],

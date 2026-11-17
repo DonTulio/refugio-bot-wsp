@@ -21,6 +21,11 @@ test('short explicit decisions do not depend on the language model', async () =>
   assert.deepEqual(await withApiKey.adminIntent('aprueba por 6.000'), { decision: 'approve', amount: 6000, reason: '' })
   assert.deepEqual(await withApiKey.adminIntent('Sí, con 10.000'), { decision: 'approve', amount: 10000, reason: '' })
   assert.equal((await withApiKey.adminIntent('Sí, con 0')).decision, 'unclear')
+  assert.deepEqual(await withApiKey.adminIntent('Correcto, con 6 mil de saldo'), { decision: 'approve', amount: 6000, reason: '' })
+  assert.deepEqual(await withApiKey.adminIntent('Correcto con $6.000 de saldo'), { decision: 'approve', amount: 6000, reason: '' })
+  for (const message of ['¿Correcto con 6 mil de saldo?', 'Correcto, con 6 mil de saldo, pero no apruebo', 'Correcto, la solicitud sigue pendiente']) {
+    assert.equal((await agent.adminIntent(message)).decision, 'unclear', message)
+  }
 })
 
 test('explicit administrator amount can override the proposed amount', async () => {

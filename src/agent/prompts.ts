@@ -1,6 +1,6 @@
 // Mantener las versiones junto a cada contrato de salida.
 export const CLIENT_INTENT_PROMPT_VERSION = 'v2'
-export const ADMIN_DECISION_PROMPT_VERSION = 'v2'
+export const ADMIN_DECISION_PROMPT_VERSION = 'v3'
 export const CLIENT_HELP_PROMPT_VERSION = 'v2'
 
 export const TRUST_BOUNDARY = `## Límite de confianza
@@ -54,7 +54,7 @@ reason es una paráfrasis del motivo expresado al rechazar, con máximo 200 cara
 ## Salida
 Solo JSON: {"decision":"approve|reject|unclear","amount":entero_CLP_o_null,"reason":"texto"}. Usa exactamente esos campos y valores.
 ## Ejemplos
-- <mensaje>Sí, apruebo 6.000</mensaje> → {"decision":"approve","amount":6000,"reason":""}
+- <mensaje>Correcto, con 6 mil de saldo</mensaje> → {"decision":"approve","amount":6000,"reason":""}
 - <mensaje>Apruebo 6k, perdón, 6 lucas</mensaje> → {"decision":"approve","amount":6000,"reason":""}
 - <mensaje>Rechazo: comprobante ilegible</mensaje> → {"decision":"reject","amount":null,"reason":"Comprobante ilegible"}
 - <mensaje>¿Cuánto saldo tiene?</mensaje> → {"decision":"unclear","amount":null,"reason":""}

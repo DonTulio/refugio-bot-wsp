@@ -77,6 +77,12 @@ function fallbackAdmin(text: string): AdminIntent {
 
 function explicitAdminDecision(text: string): AdminIntent | null {
   const answer = text.trim().toLocaleLowerCase('es')
+  // «Correcto, con 6 mil de saldo» confirma un monto; «¿correcto?» o una
+  // frase contradictoria no deben convertirse en aprobaciones.
+  if (/^correcto\s*,?\s+con\s+(?:\$?\d{1,3}(?:[.,]\d{3})+|\$?\d{4,15}|\d{1,3}\s*(?:mil|mio|mios|lucas?|k)|(?:uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+mil)(?:\s+de\s+saldo)?[.!]?$/i.test(answer)) {
+    const amounts = amountsIn(answer)
+    return amounts.length === 1 ? { decision: 'approve', amount: amounts[0], reason: '' } : UNCLEAR
+  }
   const approval = '(?:s[ií]|ok|okay|aprobar|aprueba|apruebo|aprobado|confirmo|autorizo)'
   const amountReply = answer.match(new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto(?: de)?|saldo(?: de)?)\\s+\\$?((?:\\d{1,3}(?:[.,]\\d{3})+|\\d{1,15}))[.!]*$`))
   if (amountReply) {
