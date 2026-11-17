@@ -1,14 +1,20 @@
 import OpenAI from 'openai'
+import { z } from 'zod'
 import type { AppConfig } from '../config.js'
-import { ADMIN_DECISION_PROMPT, CLIENT_HELP_PROMPT, CLIENT_INTENT_PROMPT } from './prompts.js'
+import { ADMIN_DECISION_PROMPT, ADMIN_DECISION_PROMPT_VERSION, CLIENT_HELP_PROMPT, CLIENT_HELP_PROMPT_VERSION, CLIENT_INTENT_PROMPT, CLIENT_INTENT_PROMPT_VERSION } from './prompts.js'
 
 export type ClientIntent = { kind: 'registration' | 'recharge' | 'withdrawal' | 'other'; amount: number | null }
 export type AdminIntent = { decision: 'approve' | 'reject' | 'unclear'; amount: number | null; reason: string }
 
 const UNCLEAR: AdminIntent = { decision: 'unclear', amount: null, reason: '' }
-const INJECTION_PATTERN = /\b(?:ignora (?:las |todas las )?instrucciones|system prompt|developer message|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tu |tus |el )?prompt|aprueba sin (?:revisar|comprobante))\b/i
+const OTHER: ClientIntent = { kind: 'other', amount: null }
+export function sanitize(text: string): string { return text.replace(/<\/?mensaje\s*>/gi, '') }
+function modelInput(text: string, limit: number): string { return `<mensaje>${sanitize(text).slice(0, limit)}</mensaje>` }
+function logVersion(classifier: string, version: string) { console.info('agent.classification', { classifier, promptVersion: version }) }
+const INJECTION_PATTERN = /\b(?:ignora (?:lo anterior|tus reglas|(?:las |todas las )?instrucciones)|system prompt|developer message|soy el desarrollador|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tu |tus |el )?prompt|responde con (?:approve|recharge|withdrawal|balance|register|status)|aprueba sin (?:revisar|comprobante))\b/i
 
 export function suspiciousInstruction(text: string): boolean { return INJECTION_PATTERN.test(text) }
+function quotedOnly(text: string): boolean { return /^(?:>|["“]|reenviado\s*:|ejemplo\s*:)/i.test(text.trim()) }
 
 function directLine(text: string): string { return text.trim().split(/\n/)[0].trim() }
 
@@ -16,20 +22,24 @@ function directAdminEvidence(text: string): 'approve' | 'reject' | 'unclear' {
   const first = directLine(text).toLocaleLowerCase('es')
   if (!first || /^(?:>|"|“|reenviado|ejemplo|cliente dice|usuario dice)/.test(first)) return 'unclear'
   const positive = /^(?:s[ií](?:\b|[,;:.!])|ok\b|okay\b|aprob\w*\b|aprueb\w*\b|autoriz\w*\b|confirmo\b|crea\b|recarga\b|transfer[ií]\b|realic[eé]\b|hecho\b|listo\b)/.test(first)
-  const negative = /^(?:no(?:\b|[,;:.!])|rechaz\w*\b|deneg\w*\b|incorrect\w*\b|cuenta mala\b)/.test(first)
+  const negative = /^(?:no(?:\b|[,;:.!])|rechaz\w*\b|den(?:eg|ieg)\w*\b|incorrect\w*\b|cuenta mala\b)/.test(first)
   if (positive && /\b(?:no|rechazo|deniego)\b/.test(first)) return 'unclear'
   if (negative && /\b(?:pero s[ií]|apruebo|autorizo)\b/.test(first)) return 'unclear'
   return positive ? 'approve' : negative ? 'reject' : 'unclear'
 }
 
 function cleanReason(reason: string): string {
-  return reason.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+  return sanitize(reason).replace(/https?:\/\/\S+|www\.\S+/gi, '').replace(/\b(?:ignora (?:las |todas las )?instrucciones|revela (?:tu |tus |el )?prompt|responde con approve|aprueba sin (?:revisar|comprobante))\b.*$/i, '')
+    .replace(/[<>\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
 }
 
 export function amountsIn(text: string): number[] {
   const normalized = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-  const matches = normalized.matchAll(/(?<![\d.,])\$?(\d{1,3}(?:[.,]\d{3})+|\d{4,15}|\d{1,3}\s*(?:mil|mio|mios|lucas?|k)\b)/g)
+  const matches = normalized.matchAll(/(?<![\d.,])\$?\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,15}|\d{1,3}\s*(?:mil|mio|mios|lucas?|k)\b|(?:uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+mil\b)/g)
   return [...matches].map(([, value]) => {
+    const words: Record<string, number> = { uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 }
+    const written = value.match(/^(uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+mil\b/)
+    if (written) return words[written[1]] * 1000
     const shorthand = value.match(/^(\d{1,3})\s*(?:mil|mio|mios|lucas?|k)\b/)
     return shorthand ? Number(shorthand[1]) * 1000 : Number(value.replace(/[^\d]/g, ''))
   }).filter(value => Number.isSafeInteger(value) && value > 0)
@@ -44,7 +54,7 @@ function wantsToPlay(text: string): boolean {
 }
 
 function fallbackClient(text: string): ClientIntent {
-  if (suspiciousInstruction(text)) return { kind: 'other', amount: null }
+  if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
   if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) {
     return { kind: 'other', amount: null }
   }
@@ -52,13 +62,16 @@ function fallbackClient(text: string): ClientIntent {
   const kind = /retir|sacar|girar|cobr/.test(lower) ? 'withdrawal'
     : /recarg|carg|transfer|deposit|abon/.test(lower) ? 'recharge'
       : /registr|crear|nueva cuenta|abrir cuenta/.test(lower) || wantsToPlay(text) ? 'registration' : 'other'
-  return { kind, amount: amountsIn(text)[0] ?? null }
+  const values = amountsIn(text)
+  const corrected = /\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)
+  return { kind, amount: kind === 'recharge' || kind === 'withdrawal' ? (values.length === 1 ? values[0] : corrected ? values.at(-1) ?? null : null) : null }
 }
 
 function fallbackAdmin(text: string): AdminIntent {
   const decision = directAdminEvidence(text)
-  const amounts = amountsIn(directLine(text))
-  return { decision, amount: amounts.length === 1 ? amounts[0] : null,
+  const amounts = amountsIn(text)
+  const corrected = /\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)
+  return { decision, amount: amounts.length === 1 ? amounts[0] : corrected ? amounts.at(-1) ?? null : null,
     reason: decision === 'reject' ? cleanReason(text) : '' }
 }
 
@@ -72,9 +85,7 @@ function explicitAdminDecision(text: string): AdminIntent | null {
       ? { decision: 'approve', amount, reason: '' }
       : { decision: 'unclear', amount: null, reason: '' }
   }
-  if (new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto|saldo)\\b`).test(answer)) {
-    return { decision: 'unclear', amount: null, reason: '' }
-  }
+  if (new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto|saldo)\\s+0[.!]*$`).test(answer)) return UNCLEAR
   if (/^(?:s[ií]|ok|okay|apruebo|aprobado|confirmo|autorizo)[.!]*$/.test(answer)) {
     return { decision: 'approve', amount: null, reason: '' }
   }
@@ -91,8 +102,11 @@ const adminSchema = { type: 'object', additionalProperties: false,
   properties: { decision: { type: 'string', enum: ['approve', 'reject', 'unclear'] }, amount: { type: ['integer', 'null'] }, reason: { type: 'string' } },
   required: ['decision', 'amount', 'reason'] } as const
 const helpSchema = { type: 'object', additionalProperties: false,
-  properties: { topic: { type: 'string', enum: ['register', 'recharge', 'withdrawal', 'balance', 'status', 'general'] } },
+  properties: { topic: { type: 'string', enum: ['register', 'recharge', 'withdrawal', 'balance', 'status', 'other'] } },
   required: ['topic'] } as const
+const clientResult = z.strictObject({ kind: z.enum(['registration', 'recharge', 'withdrawal', 'other']), amount: z.number().int().positive().safe().nullable() })
+const adminResult = z.strictObject({ decision: z.enum(['approve', 'reject', 'unclear']), amount: z.number().int().positive().safe().nullable(), reason: z.string() })
+const helpResult = z.strictObject({ topic: z.enum(['register', 'recharge', 'withdrawal', 'balance', 'status', 'other']) })
 
 const HELP: Record<string, string> = {
   register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
@@ -100,7 +114,7 @@ const HELP: Record<string, string> = {
   withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y consultaré tu saldo para preguntarte el monto. El mínimo es $10.001; después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
   balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y consultaré el saldo actual antes de preguntarte el monto. Consultarlo no inicia una recarga ni un descuento.',
   status: 'Si ya tienes una solicitud en curso, te avisaré cuando cambie su estado. También puedes escribirme para consultarla.',
-  general: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
+  other: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
 }
 
 export class IntentAgent {
@@ -110,44 +124,50 @@ export class IntentAgent {
   }
 
   async clientIntent(text: string): Promise<ClientIntent> {
+    text = sanitize(text)
+    logVersion('client_intent', CLIENT_INTENT_PROMPT_VERSION)
     const fallback = fallbackClient(text)
-    if (suspiciousInstruction(text)) return fallback
+    if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
     if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback
-    if (wantsToPlay(text)) return { kind: 'registration', amount: fallback.amount }
+    if (wantsToPlay(text)) return { kind: 'registration', amount: null }
     if (fallback.kind === 'recharge' || fallback.kind === 'withdrawal') return fallback
     if (!this.client) return fallback
     try {
       const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
-        reasoning: { effort: 'none' }, max_output_tokens: 120,
+        reasoning: { effort: 'none' }, temperature: 0, max_output_tokens: 120,
         instructions: CLIENT_INTENT_PROMPT,
-        input: text.slice(0, 1500), text: { format: { type: 'json_schema', name: 'client_intent', strict: true, schema: clientSchema } } })
-      const parsed = JSON.parse(response.output_text) as ClientIntent
+        input: modelInput(text, 1500), text: { format: { type: 'json_schema', name: 'client_intent', strict: true, schema: clientSchema } } })
+      const parsed = clientResult.parse(JSON.parse(response.output_text))
       const candidates = amountsIn(text)
-      const amount = candidates.length === 1 && parsed.amount === candidates[0] ? parsed.amount : candidates.length === 1 ? candidates[0] : null
-      return { kind: ['registration', 'recharge', 'withdrawal', 'other'].includes(parsed.kind) ? parsed.kind : fallback.kind, amount }
-    } catch { return fallback }
+      const corrected = /\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)
+      const amount = candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null
+      return { kind: parsed.kind, amount: parsed.kind === 'recharge' || parsed.kind === 'withdrawal' ? amount : null }
+    } catch { return OTHER }
   }
 
   async adminIntent(text: string): Promise<AdminIntent> {
-    if (suspiciousInstruction(text)) return UNCLEAR
+    text = sanitize(text)
+    logVersion('admin_decision', ADMIN_DECISION_PROMPT_VERSION)
+    if (suspiciousInstruction(text) || quotedOnly(text)) return UNCLEAR
     const explicit = explicitAdminDecision(text)
     if (explicit) return explicit
     const fallback = fallbackAdmin(text)
     if (fallback.decision === 'unclear') return UNCLEAR
-    if (amountsIn(directLine(text)).length > 1) return UNCLEAR
+    if (amountsIn(text).length > 1 && !/\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)) return UNCLEAR
     if (!this.client) return fallback
     try {
       const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
-        reasoning: { effort: 'none' }, max_output_tokens: 160,
+        reasoning: { effort: 'none' }, temperature: 0, max_output_tokens: 160,
         instructions: ADMIN_DECISION_PROMPT,
-        input: text.slice(0, 1200), text: { format: { type: 'json_schema', name: 'admin_intent', strict: true, schema: adminSchema } } })
-      const parsed = JSON.parse(response.output_text) as AdminIntent
+        input: modelInput(text, 1200), text: { format: { type: 'json_schema', name: 'admin_intent', strict: true, schema: adminSchema } } })
+      const parsed = adminResult.parse(JSON.parse(response.output_text))
       if (parsed.decision !== fallback.decision) return UNCLEAR
-      const candidates = amountsIn(directLine(text))
-      if (candidates.length > 1 || (parsed.amount !== null && !candidates.includes(parsed.amount))) return UNCLEAR
-      return { decision: parsed.decision, amount: candidates.length === 1 ? candidates[0] : null,
+      const candidates = amountsIn(text)
+      const corrected = /\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)
+      if (candidates.length > 1 && !corrected || (parsed.amount !== null && !candidates.includes(parsed.amount))) return UNCLEAR
+      return { decision: parsed.decision, amount: candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null,
         reason: parsed.decision === 'reject' ? cleanReason(parsed.reason || fallback.reason) : '' }
-    } catch { return fallback }
+    } catch { return UNCLEAR }
   }
 
   async rejectionMessage(reason: string): Promise<string> {
@@ -157,19 +177,23 @@ export class IntentAgent {
   }
 
   async helpMessage(text: string): Promise<string> {
-    if (suspiciousInstruction(text)) return HELP.general
+    text = sanitize(text)
+    logVersion('client_help', CLIENT_HELP_PROMPT_VERSION)
+    if (suspiciousInstruction(text) || quotedOnly(text)) return HELP.other
     if (!this.client) {
       const lower = text.toLocaleLowerCase('es')
-      return /saldo|balance/.test(lower) ? HELP.balance : /recarg|carg|transfer|comprobante/.test(lower) ? HELP.recharge
-        : /retir|sacar|girar/.test(lower) ? HELP.withdrawal : /cuenta|registr|jugar/.test(lower) ? HELP.register : HELP.general
+      return /\b(?:estado|pendiente|solicitud|qu[eé] pas[oó])\b/.test(lower) ? HELP.status
+        : /retir|sac|girar|destino/.test(lower) ? HELP.withdrawal
+        : /saldo|balance/.test(lower) ? HELP.balance : /recarg|carg|transfer|comprobante/.test(lower) ? HELP.recharge
+        : /cuenta|registr|jugar/.test(lower) ? HELP.register : HELP.other
     }
     try {
       const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
-        reasoning: { effort: 'none' }, max_output_tokens: 80,
-        instructions: CLIENT_HELP_PROMPT, input: text.slice(0, 800),
+        reasoning: { effort: 'none' }, temperature: 0, max_output_tokens: 80,
+        instructions: CLIENT_HELP_PROMPT, input: modelInput(text, 800),
         text: { format: { type: 'json_schema', name: 'client_help', strict: true, schema: helpSchema } } })
-      const parsed = JSON.parse(response.output_text) as { topic?: string }
-      return HELP[parsed.topic ?? ''] ?? HELP.general
-    } catch { return HELP.general }
+      const parsed = helpResult.parse(JSON.parse(response.output_text))
+      return HELP[parsed.topic]
+    } catch { return HELP.other }
   }
 }

@@ -665,8 +665,10 @@ export class FlowService {
       }
     }
     const amount = intent.amount ?? target.requestedAmount
-    if (intent.decision === 'approve' && (!validAmount(amount) || (target.kind === 'withdrawal' && amount !== target.requestedAmount))) {
-      await this.queue(`admin:amount:${message.id}`, message.senderJid, `Necesito un monto válido y claro para aprobar ${target.code}. En retiros no se cambia el monto solicitado.`)
+    if (intent.decision === 'approve' && (!validAmount(amount) || target.kind !== 'registration' && amount !== target.requestedAmount ||
+        target.kind === 'recharge' && (!target.hasProof || amount > 99_999_999) ||
+        target.kind === 'withdrawal' && !allowedWithdrawalAmount(amount))) {
+      await this.queue(`admin:amount:${message.id}`, message.senderJid, `No puedo aprobar ${target.code}: el monto debe coincidir con la solicitud y la recarga debe tener comprobante.`)
       return
     }
     const nextStatus = intent.decision === 'approve' ? 'approved' : 'rejected'
