@@ -66,9 +66,10 @@ def write_private(path: Path, content: str) -> None:
         raise
 
 
-def render_nginx(template: str, domain: str, allowed: list[str]) -> str:
+def render_nginx(template: str, domain: str, allowed: list[str], host_port: int) -> str:
     rendered = template.replace('qa.example.com', domain)
-    return rendered.replace('allow 192.0.2.0/24;', '\n    '.join(f'allow {cidr};' for cidr in allowed))
+    rendered = rendered.replace('allow 192.0.2.0/24;', '\n    '.join(f'allow {cidr};' for cidr in allowed))
+    return rendered.replace('127.0.0.1:3000', f'127.0.0.1:{host_port}')
 
 
 def configure() -> None:
@@ -90,6 +91,9 @@ def configure() -> None:
     allowed = [str(network) for network in networks]
     if len(allowed) > 20:
         raise ValueError('Máximo 20 redes o IPs autorizadas')
+    host_port = int(ask('Puerto local de la app para Nginx', '3000'))
+    if not 1 <= host_port <= 65535:
+        raise ValueError('Puerto local de la app inválido')
 
     db_host = require(ask('Host DNS/IP de MySQL en servidor 2'), 'Host MySQL')
     if not HOST_RE.fullmatch(db_host):
@@ -117,6 +121,7 @@ def configure() -> None:
         '# Generado por scripts/qa_setup.py; no versionar ni incluir en el ZIP.',
         f'DATABASE_URL={url}', f'DATABASE_SSL={"true" if ca_file else "false"}',
         f'SESSION_SECRET={secrets.token_hex(32)}', f'TRUSTED_PROXY_IP={proxy_ip}',
+        f'QA_HOST_PORT={host_port}',
         'WHATSAPP_MODE=evolution', 'ALLOW_SIMULATION_WHATSAPP=true',
         'OPENAI_MODEL=gpt-6-luna', 'WEBGUN_REGISTRATION_MODE=off',
         'WEBGUN_RECHARGE_MODE=off', 'WEBGUN_WITHDRAWAL_MODE=off',
@@ -141,8 +146,8 @@ def configure() -> None:
         for path, content in (
             (targets[0], '\n'.join(qa_lines) + '\n'),
             (targets[1], '\n'.join(evolution_lines) + '\n'),
-            (targets[2], render_nginx(http_template, domain, allowed)),
-            (targets[3], render_nginx(https_template, domain, allowed)),
+            (targets[2], render_nginx(http_template, domain, allowed, host_port)),
+            (targets[3], render_nginx(https_template, domain, allowed, host_port)),
         ):
             write_private(path, content)
             created.append(path)

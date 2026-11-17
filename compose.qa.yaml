@@ -31,7 +31,7 @@ services:
       WEBGUN_WITHDRAWAL_ALLOWLIST: ${WEBGUN_WITHDRAWAL_ALLOWLIST:-}
       WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${QA_HOST_PORT:-3000}:3000"
     networks: [qa_app]
   webgun-worker:
     profiles: [webgun]

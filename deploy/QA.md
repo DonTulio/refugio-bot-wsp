@@ -22,9 +22,11 @@ Si usas TLS para MySQL, coloca el certificado CA fuera del directorio del proyec
 python3 scripts/qa_setup.py configure
 ```
 
-El script pide dominio QA, IPs o redes autorizadas, conexión MySQL, CA opcional y una clave OpenAI opcional. La contraseña MySQL y la clave OpenAI se leen sin mostrarlas. Genera aleatoriamente `SESSION_SECRET`, `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET`. Crea `.env.qa` y `.env.evolution` con modo `0600`, además de `deploy/nginx/qa.http.conf` y `deploy/nginx/qa.conf`. Rechaza sobrescribir archivos existentes. No vuelvas a incluir estos cuatro archivos generados en el ZIP.
+El script pide dominio QA, IPs o redes autorizadas, puerto local para Nginx, conexión MySQL, CA opcional y una clave OpenAI opcional. La contraseña MySQL y la clave OpenAI se leen sin mostrarlas. Genera aleatoriamente `SESSION_SECRET`, `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET`. Crea `.env.qa` y `.env.evolution` con modo `0600`, además de `deploy/nginx/qa.http.conf` y `deploy/nginx/qa.conf`. Rechaza sobrescribir archivos existentes. No vuelvas a incluir estos cuatro archivos generados en el ZIP.
 
 Si ya tienes `.env` y `.env.evolution`, no ejecutes `configure`: copia `.env` a `.env.qa` sin sobrescribir uno existente, revisa que `DATABASE_URL` apunte al servidor 2 y agrega `TRUSTED_PROXY_IP=127.0.0.1` como valor temporal. Para MySQL de intranet sin TLS, agrega `DATABASE_SSL=false`; no necesitas `MYSQL_CA_HOST_FILE`. Después de crear la red Docker, `proxy-ip` sustituye la IP temporal por el gateway real.
+
+Para usar el puerto local 3110, define `QA_HOST_PORT=3110` en `.env.qa` y apunta Nginx a `http://127.0.0.1:3110`. Mantén `PORT: "3000"` y el destino Docker `:3000` en Compose; Evolution sigue llamando a `http://app:3000`. El mapeo resultante es `127.0.0.1:3110:3000`.
 
 `WEBGUN_*_MODE=off` deja las operaciones WebGun simuladas. El canal de WhatsApp usa Evolution y exige `ALLOW_SIMULATION_WHATSAPP=true`. Activa operaciones reales solo después de la autorización específica y con allowlist.
 
@@ -86,3 +88,4 @@ curl --fail http://127.0.0.1:3000/api/health/ready
 ```
 
 Comprueba que el sitio HTTPS funciona desde una IP autorizada y que una IP no autorizada recibe 403. El perfil `webgun` incorpora el worker solo cuando se habilite una operación real y se configuren sus credenciales. Si MySQL usa TLS, añade `-f compose.qa.mysql-tls.yaml` a todos los comandos Compose y configura `MYSQL_CA_HOST_FILE` en `.env.qa`; el cliente verificará el certificado. No uses `rejectUnauthorized=false` para sortear errores de certificados.
+En el ejemplo de readiness, cambia el puerto `3000` por `QA_HOST_PORT` si elegiste otro valor, como `3110`.
