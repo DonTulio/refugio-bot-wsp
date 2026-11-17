@@ -10,8 +10,7 @@ services:
       HOST: 0.0.0.0
       PORT: "3000"
       DATABASE_URL: ${DATABASE_URL:?Configure la URL de MySQL del servidor 2}
-      DATABASE_SSL: "true"
-      DATABASE_SSL_CA_FILE: /run/secrets/mysql-ca.pem
+      DATABASE_SSL: ${DATABASE_SSL:-false}
       SESSION_SECRET: ${SESSION_SECRET:?Configure SESSION_SECRET}
       TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:?Configure la IP del gateway Docker vista desde app}
       WHATSAPP_MODE: ${WHATSAPP_MODE:-mock}
@@ -33,8 +32,6 @@ services:
       WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
     ports:
       - "127.0.0.1:3000:3000"
-    volumes:
-      - ${MYSQL_CA_HOST_FILE:?Configure la ruta al CA de MySQL en el servidor 1}:/run/secrets/mysql-ca.pem:ro
     networks: [qa_app]
   webgun-worker:
     profiles: [webgun]
@@ -48,8 +45,7 @@ services:
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?Configure la URL de MySQL del servidor 2}
-      DATABASE_SSL: "true"
-      DATABASE_SSL_CA_FILE: /run/secrets/mysql-ca.pem
+      DATABASE_SSL: ${DATABASE_SSL:-false}
       SESSION_SECRET: ${SESSION_SECRET:?Configure SESSION_SECRET}
       WEBGUN_REGISTRATION_MODE: ${WEBGUN_REGISTRATION_MODE:-off}
       WEBGUN_REGISTRATION_ALLOWLIST: ${WEBGUN_REGISTRATION_ALLOWLIST:-}
@@ -62,8 +58,6 @@ services:
       WEBGUN_PASSWORD: ${WEBGUN_PASSWORD:-}
       WEBGUN_ACCESS_ORIGIN: ${WEBGUN_ACCESS_ORIGIN:-https://refugionline.com}
       WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
-    volumes:
-      - ${MYSQL_CA_HOST_FILE:?Configure la ruta al CA de MySQL en el servidor 1}:/run/secrets/mysql-ca.pem:ro
     networks: [qa_worker]
   evolution:
     networks: [qa_app, qa_evolution]

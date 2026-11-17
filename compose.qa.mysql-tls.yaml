@@ -1,0 +1,15 @@
+# Opcional: añadir este tercer archivo Compose cuando MySQL tenga TLS y CA.
+# Requiere MYSQL_CA_HOST_FILE en .env.qa y certificado válido para DATABASE_URL.
+services:
+  app:
+    environment:
+      DATABASE_SSL: "true"
+      DATABASE_SSL_CA_FILE: /run/secrets/mysql-ca.pem
+    volumes:
+      - ${MYSQL_CA_HOST_FILE:?Configure la ruta al CA de MySQL en el servidor 1}:/run/secrets/mysql-ca.pem:ro
+  webgun-worker:
+    environment:
+      DATABASE_SSL: "true"
+      DATABASE_SSL_CA_FILE: /run/secrets/mysql-ca.pem
+    volumes:
+      - ${MYSQL_CA_HOST_FILE:?Configure la ruta al CA de MySQL en el servidor 1}:/run/secrets/mysql-ca.pem:ro

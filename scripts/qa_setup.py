@@ -22,7 +22,8 @@ NETWORK = 'refugio-qa_qa_app'
 DOMAIN_RE = re.compile(r'^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
 HOST_RE = re.compile(r'^[a-zA-Z0-9.-]+$')
 BUNDLE_FILES = (
-    '.dockerignore', '.env.qa.example', '.env.evolution.example', 'compose.qa.yaml', 'compose.evolution.yaml',
+    '.dockerignore', '.env.qa.example', '.env.evolution.example', 'compose.qa.yaml',
+    'compose.qa.mysql-tls.yaml', 'compose.evolution.yaml',
     'Dockerfile', 'Dockerfile.webgun', 'package.json', 'package-lock.json',
     'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts',
     'web/index.html', 'web/tsconfig.json', 'deploy/QA.md',
@@ -99,11 +100,13 @@ def configure() -> None:
     db_name = require(ask('Nombre de base QA', 'refugio'), 'Base QA')
     db_user = require(ask('Usuario MySQL exclusivo de QA', 'refugio'), 'Usuario MySQL')
     db_password = require(getpass.getpass('Contraseña del usuario MySQL ya creado en servidor 2: '), 'Contraseña MySQL')
-    ca_file = Path(require(ask('Ruta absoluta al certificado CA de MySQL en servidor 1'), 'CA MySQL'))
-    if not ca_file.is_absolute() or not ca_file.is_file() or ':' in str(ca_file):
-        raise ValueError('La ruta del CA debe ser absoluta, existir como archivo y no contener dos puntos')
-    if not os.access(ca_file, os.R_OK):
-        raise ValueError('El certificado CA no es legible')
+    ca_answer = ask('Ruta al CA de MySQL (Enter si MySQL de QA no usa TLS)')
+    ca_file = Path(ca_answer) if ca_answer else None
+    if ca_file:
+        if not ca_file.is_absolute() or not ca_file.is_file() or ':' in str(ca_file):
+            raise ValueError('La ruta del CA debe ser absoluta, existir como archivo y no contener dos puntos')
+        if not os.access(ca_file, os.R_OK):
+            raise ValueError('El certificado CA no es legible')
     openai_key = getpass.getpass('OpenAI API key (opcional; Enter para omitir): ').strip()
     if '\n' in openai_key or '\r' in openai_key:
         raise ValueError('OpenAI API key inválida')
@@ -112,12 +115,14 @@ def configure() -> None:
     proxy_ip = gateway_ip() or '127.0.0.1'  # Valor seguro hasta crear la red Docker.
     qa_lines = [
         '# Generado por scripts/qa_setup.py; no versionar ni incluir en el ZIP.',
-        f'DATABASE_URL={url}', f'MYSQL_CA_HOST_FILE={ca_file}',
+        f'DATABASE_URL={url}', f'DATABASE_SSL={"true" if ca_file else "false"}',
         f'SESSION_SECRET={secrets.token_hex(32)}', f'TRUSTED_PROXY_IP={proxy_ip}',
         'WHATSAPP_MODE=evolution', 'ALLOW_SIMULATION_WHATSAPP=true',
         'OPENAI_MODEL=gpt-6-luna', 'WEBGUN_REGISTRATION_MODE=off',
         'WEBGUN_RECHARGE_MODE=off', 'WEBGUN_WITHDRAWAL_MODE=off',
     ]
+    if ca_file:
+        qa_lines.append(f'MYSQL_CA_HOST_FILE={ca_file}')
     if openai_key:
         qa_lines.append(f'OPENAI_API_KEY={openai_key}')
     evolution_lines = [
@@ -148,6 +153,8 @@ def configure() -> None:
     print('Configuración creada: .env.qa, .env.evolution y dos archivos Nginx en deploy/nginx/.')
     if proxy_ip == '127.0.0.1':
         print('Cuando exista la red Docker, ejecuta: python3 scripts/qa_setup.py proxy-ip')
+    if ca_file:
+        print('Para MySQL con TLS, añade -f compose.qa.mysql-tls.yaml a todos los comandos Compose.')
     print('Instala primero qa.http.conf para Certbot; qa.conf se instala después del certificado.')
 
 

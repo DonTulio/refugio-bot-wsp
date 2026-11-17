@@ -14,15 +14,17 @@ El script imprime la ruta del ZIP y su SHA-256. Copia ese ZIP al servidor 1 por 
 
 ## 2. Preparar MySQL y generar los archivos locales
 
-En el servidor 2, habilita MySQL con TLS y certificado cuyo nombre coincida con el host de `DATABASE_URL`. Usa una base y un usuario exclusivos de QA. Autoriza TCP 3306 solo desde el servidor 1 mediante firewall y permisos de MySQL. Guarda una copia de seguridad antes de migrar.
+En el servidor 2, usa una base y un usuario exclusivos de QA. Autoriza TCP 3306 solo desde el servidor 1 mediante firewall y permisos de MySQL. Guarda una copia de seguridad antes de migrar. Si MySQL de QA aún no tiene TLS, `DATABASE_SSL=false` permite iniciar por la intranet; el tráfico MySQL viaja sin cifrar, por lo que esta opción se limita al entorno QA y a esa ruta privada. Para habilitar TLS más adelante, usa `compose.qa.mysql-tls.yaml` con un certificado CA cuyo nombre de servidor coincida con `DATABASE_URL`.
 
-En el servidor 1, coloca el certificado CA de MySQL fuera del directorio del proyecto. El certificado CA no es secreto y debe ser legible por los usuarios de los contenedores (por ejemplo, modo `0644`); Compose lo montará de solo lectura. Desde el directorio extraído:
+Si usas TLS para MySQL, coloca el certificado CA fuera del directorio del proyecto. El certificado CA no es secreto y debe ser legible por los usuarios de los contenedores (por ejemplo, modo `0644`); el archivo Compose opcional lo montará de solo lectura. Desde el directorio extraído:
 
 ```sh
 python3 scripts/qa_setup.py configure
 ```
 
-El script pide dominio QA, IPs o redes autorizadas, conexión MySQL, ruta del CA y una clave OpenAI opcional. La contraseña MySQL y la clave OpenAI se leen sin mostrarlas. Genera aleatoriamente `SESSION_SECRET`, `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET`. Crea `.env.qa` y `.env.evolution` con modo `0600`, además de `deploy/nginx/qa.http.conf` y `deploy/nginx/qa.conf`. Rechaza sobrescribir archivos existentes. No vuelvas a incluir estos cuatro archivos generados en el ZIP.
+El script pide dominio QA, IPs o redes autorizadas, conexión MySQL, CA opcional y una clave OpenAI opcional. La contraseña MySQL y la clave OpenAI se leen sin mostrarlas. Genera aleatoriamente `SESSION_SECRET`, `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET`. Crea `.env.qa` y `.env.evolution` con modo `0600`, además de `deploy/nginx/qa.http.conf` y `deploy/nginx/qa.conf`. Rechaza sobrescribir archivos existentes. No vuelvas a incluir estos cuatro archivos generados en el ZIP.
+
+Si ya tienes `.env` y `.env.evolution`, no ejecutes `configure`: copia `.env` a `.env.qa` sin sobrescribir uno existente, revisa que `DATABASE_URL` apunte al servidor 2 y agrega `TRUSTED_PROXY_IP=127.0.0.1` como valor temporal. Para MySQL de intranet sin TLS, agrega `DATABASE_SSL=false`; no necesitas `MYSQL_CA_HOST_FILE`. Después de crear la red Docker, `proxy-ip` sustituye la IP temporal por el gateway real.
 
 `WEBGUN_*_MODE=off` deja las operaciones WebGun simuladas. El canal de WhatsApp usa Evolution y exige `ALLOW_SIMULATION_WHATSAPP=true`. Activa operaciones reales solo después de la autorización específica y con allowlist.
 
@@ -83,4 +85,4 @@ docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -
 curl --fail http://127.0.0.1:3000/api/health/ready
 ```
 
-Comprueba que el sitio HTTPS funciona desde una IP autorizada y que una IP no autorizada recibe 403. El perfil `webgun` incorpora el worker solo cuando se habilite una operación real y se configuren sus credenciales. `compose.qa.yaml` fuerza TLS para MySQL y valida su certificado con el CA montado; no desactives esa verificación para resolver un error de conexión.
+Comprueba que el sitio HTTPS funciona desde una IP autorizada y que una IP no autorizada recibe 403. El perfil `webgun` incorpora el worker solo cuando se habilite una operación real y se configuren sus credenciales. Si MySQL usa TLS, añade `-f compose.qa.mysql-tls.yaml` a todos los comandos Compose y configura `MYSQL_CA_HOST_FILE` en `.env.qa`; el cliente verificará el certificado. No uses `rejectUnauthorized=false` para sortear errores de certificados.
