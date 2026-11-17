@@ -35,6 +35,7 @@ function csrfToken(secret: string, token: string): string {
 export function createApp(config: AppConfig, db: Database, pool: Pool) {
   const flow = new FlowService(config, db)
   const app = Fastify({
+    trustProxy: config.trustedProxyIp || false,
     logger: { redact: ['req.headers.cookie', 'req.headers.authorization', 'req.headers.x-webhook-secret', 'res.headers.set-cookie'] },
     bodyLimit: 64 * 1024,
     requestTimeout: 15_000,

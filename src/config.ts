@@ -1,4 +1,5 @@
 import 'dotenv/config'
+import { isIP } from 'node:net'
 import { parseOperationAllowlist } from './webgun/scope.js'
 
 function required(name: string): string {
@@ -14,6 +15,8 @@ export function loadConfig() {
   if (sessionSecret.length < 32 || sessionSecret.startsWith('replace-with-')) {
     throw new Error('SESSION_SECRET debe ser un secreto aleatorio de al menos 32 caracteres')
   }
+  const trustedProxyIp = process.env.TRUSTED_PROXY_IP?.trim()
+  if (trustedProxyIp && !isIP(trustedProxyIp)) throw new Error('TRUSTED_PROXY_IP debe ser una dirección IP concreta')
   const whatsappMode = process.env.WHATSAPP_MODE ?? 'mock'
   if (whatsappMode !== 'mock' && whatsappMode !== 'evolution') throw new Error('WHATSAPP_MODE inválido')
   const webgunRegistrationMode = process.env.WEBGUN_REGISTRATION_MODE ?? 'off'
@@ -50,6 +53,7 @@ export function loadConfig() {
     databaseSsl: process.env.DATABASE_SSL === 'true',
     databaseSslCaFile: process.env.DATABASE_SSL_CA_FILE,
     sessionSecret,
+    trustedProxyIp,
     whatsappMode,
     evolutionBaseUrl: process.env.EVOLUTION_BASE_URL,
     evolutionApiKey: process.env.EVOLUTION_API_KEY,
