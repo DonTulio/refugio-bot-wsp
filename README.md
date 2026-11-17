@@ -33,6 +33,10 @@ Construir con `docker build -t entretenimiento-refugio:phase1 .`. La imagen cont
 
 El primer administrador también puede crearse desde la imagen con `node dist/scripts/create-admin.js nombre_usuario` en una terminal interactiva conectada a la misma base. No pasar su contraseña como argumento ni variable de entorno.
 
+## Entorno QA en dos servidores
+
+La rama `qa` tiene una configuración separada para app y Evolution en el servidor 1, MySQL con TLS en el servidor 2 y Nginx del host como proxy HTTPS. Consulta [deploy/QA.md](deploy/QA.md); `compose.qa.yaml` no crea MySQL local. `main` conserva el flujo de desarrollo.
+
 ## Evolution API y agente
 
 Evolution API v2.3.7 se ejecuta en Docker con PostgreSQL y Redis propios; el MySQL de esta aplicación permanece separado. Copiar `.env.evolution.example` a `.env.evolution` y reemplazar `EVOLUTION_DB_PASSWORD`, `EVOLUTION_AUTH_KEY` y `EVOLUTION_WEBHOOK_SECRET` con valores aleatorios distintos. Este archivo está ignorado por Git.

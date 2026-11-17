@@ -1,0 +1,78 @@
+# Servidor 1: app, worker opcional y Evolution. MySQL vive en el servidor 2.
+# Combinar con compose.evolution.yaml; no combinar con compose.yaml (incluye MySQL local).
+name: refugio-qa
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DATABASE_URL: ${DATABASE_URL:?Configure la URL de MySQL del servidor 2}
+      DATABASE_SSL: "true"
+      DATABASE_SSL_CA_FILE: /run/secrets/mysql-ca.pem
+      SESSION_SECRET: ${SESSION_SECRET:?Configure SESSION_SECRET}
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:?Configure la IP del gateway Docker vista desde app}
+      WHATSAPP_MODE: ${WHATSAPP_MODE:-mock}
+      EVOLUTION_BASE_URL: http://evolution:8080
+      EVOLUTION_API_KEY: ${EVOLUTION_AUTH_KEY:-}
+      EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-refugio}
+      EVOLUTION_WEBHOOK_SECRET: ${EVOLUTION_WEBHOOK_SECRET:-}
+      EVOLUTION_WEBHOOK_URL: http://app:3000/api/webhooks/evolution
+      ALLOW_SIMULATION_WHATSAPP: ${ALLOW_SIMULATION_WHATSAPP:-false}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+      INITIAL_ADMIN_WHATSAPP: ${INITIAL_ADMIN_WHATSAPP:-}
+      WEBGUN_REGISTRATION_MODE: ${WEBGUN_REGISTRATION_MODE:-off}
+      WEBGUN_REGISTRATION_ALLOWLIST: ${WEBGUN_REGISTRATION_ALLOWLIST:-}
+      WEBGUN_RECHARGE_MODE: ${WEBGUN_RECHARGE_MODE:-off}
+      WEBGUN_RECHARGE_ALLOWLIST: ${WEBGUN_RECHARGE_ALLOWLIST:-}
+      WEBGUN_WITHDRAWAL_MODE: ${WEBGUN_WITHDRAWAL_MODE:-off}
+      WEBGUN_WITHDRAWAL_ALLOWLIST: ${WEBGUN_WITHDRAWAL_ALLOWLIST:-}
+      WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ${MYSQL_CA_HOST_FILE:?Configure la ruta al CA de MySQL en el servidor 1}:/run/secrets/mysql-ca.pem:ro
+    networks: [qa_app]
+  webgun-worker:
+    profiles: [webgun]
+    build:
+      context: .
+      dockerfile: Dockerfile.webgun
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 3m
+    shm_size: 1gb
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?Configure la URL de MySQL del servidor 2}
+      DATABASE_SSL: "true"
+      DATABASE_SSL_CA_FILE: /run/secrets/mysql-ca.pem
+      SESSION_SECRET: ${SESSION_SECRET:?Configure SESSION_SECRET}
+      WEBGUN_REGISTRATION_MODE: ${WEBGUN_REGISTRATION_MODE:-off}
+      WEBGUN_REGISTRATION_ALLOWLIST: ${WEBGUN_REGISTRATION_ALLOWLIST:-}
+      WEBGUN_RECHARGE_MODE: ${WEBGUN_RECHARGE_MODE:-off}
+      WEBGUN_RECHARGE_ALLOWLIST: ${WEBGUN_RECHARGE_ALLOWLIST:-}
+      WEBGUN_WITHDRAWAL_MODE: ${WEBGUN_WITHDRAWAL_MODE:-off}
+      WEBGUN_WITHDRAWAL_ALLOWLIST: ${WEBGUN_WITHDRAWAL_ALLOWLIST:-}
+      WEBGUN_URL: ${WEBGUN_URL:-}
+      WEBGUN_USERNAME: ${WEBGUN_USERNAME:-}
+      WEBGUN_PASSWORD: ${WEBGUN_PASSWORD:-}
+      WEBGUN_ACCESS_ORIGIN: ${WEBGUN_ACCESS_ORIGIN:-https://refugionline.com}
+      WEBGUN_MESSAGE_KEY: ${WEBGUN_MESSAGE_KEY:-}
+    volumes:
+      - ${MYSQL_CA_HOST_FILE:?Configure la ruta al CA de MySQL en el servidor 1}:/run/secrets/mysql-ca.pem:ro
+    networks: [qa_worker]
+  evolution:
+    networks: [qa_app, qa_evolution]
+  evolution-db:
+    networks: [qa_evolution]
+  evolution-redis:
+    networks: [qa_evolution]
+networks:
+  qa_app:
+  qa_worker:
+  qa_evolution:
+    internal: true
