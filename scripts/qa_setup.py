@@ -28,7 +28,7 @@ BUNDLE_FILES = (
     'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts',
     'web/index.html', 'web/tsconfig.json', 'deploy/QA.md',
     'deploy/nginx/qa.http.conf.example', 'deploy/nginx/qa.conf.example',
-    'deploy/nginx/reload-nginx.sh', 'scripts/qa_setup.py',
+    'deploy/nginx/reload-nginx.sh', 'deploy/mysql/qa_utf8mb4.sql', 'scripts/qa_setup.py',
 )
 BUNDLE_DIRS = ('src', 'web/src', 'drizzle')
 

@@ -54,6 +54,8 @@ sudo nginx -t && sudo systemctl reload nginx
 
 El hook recarga Nginx cuando Certbot renueva el certificado. El webhook de Evolution sigue entrando directamente por Docker a `http://app:3000/api/webhooks/evolution`, sin pasar por Nginx. Los puertos 3000 y 8080 solo se publican en loopback; no publiques MySQL en el servidor 1.
 
+Si MySQL informa `Incorrect string value` al guardar un mensaje con emoji, la base QA tiene columnas con codificación anterior a `utf8mb4`. Detén `app`, respalda la base y ejecuta [qa_utf8mb4.sql](mysql/qa_utf8mb4.sql) con la base QA seleccionada desde tu cliente SQL. El script convierte únicamente los campos de texto libre que reciben mensajes o respuestas, sin cambiar las claves foráneas. Comprueba que la consulta final devuelva `utf8mb4` para las seis columnas y vuelve a iniciar `app`. Para las tablas que se creen en el futuro, aplica también el `ALTER DATABASE` opcional indicado al final del archivo, con el nombre real de la base QA.
+
 ## 4. Crear la red y fijar la IP del proxy
 
 Inicia Evolution y sus almacenes para crear la red Docker. El script usa de momento `TRUSTED_PROXY_IP=127.0.0.1` si la red aún no existe; ese valor no confía en el proxy real y es seguro para el arranque inicial.
