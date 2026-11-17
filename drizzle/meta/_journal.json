@@ -43,6 +43,13 @@
       "when": 1794802529030,
       "tag": "0005_pink_mikhail_rasputin",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1794875645733,
+      "tag": "0006_secret_goblin_queen",
+      "breakpoints": true
     }
   ]
 }

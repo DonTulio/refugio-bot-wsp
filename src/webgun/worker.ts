@@ -1,10 +1,10 @@
 import { and, asc, eq, inArray, isNotNull, lt, lte, or } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
+import { admins, balanceQueries, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { seal } from '../security/sealed.js'
 import { allowedWithdrawalAmount } from '../flow/withdrawal.js'
-import { createWebgunAccount, rechargeWebgunAccount, withdrawWebgunFunds, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
+import { createWebgunAccount, readWebgunBalance, rechargeWebgunAccount, withdrawWebgunFunds, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
 import { operationAllowed } from './scope.js'
 
 type Job = typeof webgunJobs.$inferSelect
@@ -53,6 +53,47 @@ export class WebgunWorker {
       leaseUntil: new Date(Date.now() + 5 * 60_000), updatedAt: new Date() })
       .where(and(eq(webgunJobs.requestId, job.requestId), eligible))
     return updated[0].affectedRows === 1 ? { ...job, status: 'preparing', attempts: job.attempts + 1 } : null
+  }
+
+  private async checkBalance(): Promise<void> {
+    const now = new Date()
+    const eligible = or(eq(balanceQueries.status, 'pending'),
+      and(eq(balanceQueries.status, 'checking'), lt(balanceQueries.leaseUntil, now)))
+    const [query] = await this.db.select().from(balanceQueries).where(eligible)
+      .orderBy(asc(balanceQueries.createdAt)).limit(1)
+    if (!query) return
+    const claimed = await this.db.update(balanceQueries).set({ status: 'checking', attempts: query.attempts + 1,
+      leaseUntil: new Date(Date.now() + 2 * 60_000), updatedAt: new Date() })
+      .where(and(eq(balanceQueries.contactJid, query.contactJid), eq(balanceQueries.queryId, query.queryId), eligible))
+    if (claimed[0].affectedRows !== 1) return
+    try {
+      if (!operationAllowed(this.config.webgunWithdrawalMode, this.config.webgunWithdrawalAllowlist, query.contactJid)) {
+        throw new Error('BALANCE_QUERY_NOT_ALLOWED')
+      }
+      const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, query.contactJid)).limit(1)
+      if (account?.user !== query.webgunUser) throw new Error('BALANCE_QUERY_ACCOUNT_CHANGED')
+      const balance = await readWebgunBalance(this.credentials, query.webgunUser)
+      await this.db.transaction(async tx => {
+        const updated = await tx.update(balanceQueries).set({ status: 'ready', balance, leaseUntil: null, updatedAt: new Date() })
+          .where(and(eq(balanceQueries.contactJid, query.contactJid), eq(balanceQueries.queryId, query.queryId), eq(balanceQueries.status, 'checking')))
+        if (updated[0].affectedRows !== 1) return
+        await tx.insert(outgoingMessages).values({ dedupeKey: `client:balance:${query.queryId}`, recipientJid: query.contactJid,
+          body: balance >= 10_001
+            ? `Tu saldo consultado ahora es $${balance.toLocaleString('es-CL')}. ¿Cuánto te gustaría retirar? El mínimo es $10.001. Volveremos a verificar el saldo antes de descontar.`
+            : `Tu saldo consultado ahora es $${balance.toLocaleString('es-CL')}. Para retirar necesitas al menos $10.001; puedes volver a consultar después de tener saldo suficiente.` })
+      })
+    } catch {
+      await this.db.transaction(async tx => {
+        const failed = query.attempts + 1 >= 3
+        const updated = await tx.update(balanceQueries).set({ status: failed ? 'failed' : 'pending', leaseUntil: null,
+          updatedAt: new Date() })
+          .where(and(eq(balanceQueries.contactJid, query.contactJid), eq(balanceQueries.queryId, query.queryId), eq(balanceQueries.status, 'checking')))
+        if (failed && updated[0].affectedRows === 1) await tx.insert(outgoingMessages).values({
+          dedupeKey: `client:balance-failed:${query.queryId}`, recipientJid: query.contactJid,
+          body: 'No pude consultar tu saldo en este momento. Inténtalo de nuevo más tarde; no se hizo ningún descuento.' })
+      })
+    }
   }
 
   private async complete(request: Request, result: RegistrationResult): Promise<void> {
@@ -196,6 +237,7 @@ export class WebgunWorker {
       if (stale) { await this.markReview(stale.requestId, 'WORKER_INTERRUPTED_AFTER_SUBMIT'); return }
       const job = await this.claim()
       if (job) await this.process(job)
+      else await this.checkBalance()
     } finally { this.running = false }
   }
 }

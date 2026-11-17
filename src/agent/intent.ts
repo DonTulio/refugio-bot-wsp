@@ -15,7 +15,7 @@ function directLine(text: string): string { return text.trim().split(/\n/)[0].tr
 function directAdminEvidence(text: string): 'approve' | 'reject' | 'unclear' {
   const first = directLine(text).toLocaleLowerCase('es')
   if (!first || /^(?:>|"|“|reenviado|ejemplo|cliente dice|usuario dice)/.test(first)) return 'unclear'
-  const positive = /^(?:s[ií](?:\b|[,;:.!])|ok\b|okay\b|aprueb\w*\b|autoriz\w*\b|confirmo\b|crea\b|recarga\b|transfer[ií]\b|realic[eé]\b|hecho\b|listo\b)/.test(first)
+  const positive = /^(?:s[ií](?:\b|[,;:.!])|ok\b|okay\b|aprob\w*\b|aprueb\w*\b|autoriz\w*\b|confirmo\b|crea\b|recarga\b|transfer[ií]\b|realic[eé]\b|hecho\b|listo\b)/.test(first)
   const negative = /^(?:no(?:\b|[,;:.!])|rechaz\w*\b|deneg\w*\b|incorrect\w*\b|cuenta mala\b)/.test(first)
   if (positive && /\b(?:no|rechazo|deniego)\b/.test(first)) return 'unclear'
   if (negative && /\b(?:pero s[ií]|apruebo|autorizo)\b/.test(first)) return 'unclear'
@@ -37,7 +37,7 @@ export function amountsIn(text: string): number[] {
 
 function wantsToPlay(text: string): boolean {
   const lower = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-  if (/\b(?:retir|sacar|girar|recarg|carg|transfer|deposit|abon)\w*/.test(lower)) return false
+  if (/\b(?:retir|sacar|girar|cobr|recarg|carg|transfer|deposit|abon)\w*/.test(lower)) return false
   if (/\b(?:no quiero|ya no|dejar de|deje de)\b.{0,30}\b(?:jugar|participar|apostar)\b/.test(lower)) return false
   return /\b(?:quiero|quisiera|deseo|necesito|gustaria|empezar|comenzar|puedo|como)\b.{0,50}\b(?:jugar|participar|apostar)\b/.test(lower)
     || /^(?:hola[,! ]*)?(?:jugar|participar|apostar)[.!?]*$/.test(lower.trim())
@@ -49,7 +49,7 @@ function fallbackClient(text: string): ClientIntent {
     return { kind: 'other', amount: null }
   }
   const lower = text.toLocaleLowerCase('es')
-  const kind = /retir|sacar|girar/.test(lower) ? 'withdrawal'
+  const kind = /retir|sacar|girar|cobr/.test(lower) ? 'withdrawal'
     : /recarg|carg|transfer|deposit|abon/.test(lower) ? 'recharge'
       : /registr|crear|nueva cuenta|abrir cuenta/.test(lower) || wantsToPlay(text) ? 'registration' : 'other'
   return { kind, amount: amountsIn(text)[0] ?? null }
@@ -64,7 +64,7 @@ function fallbackAdmin(text: string): AdminIntent {
 
 function explicitAdminDecision(text: string): AdminIntent | null {
   const answer = text.trim().toLocaleLowerCase('es')
-  const approval = '(?:s[ií]|ok|okay|apruebo|aprobado|confirmo|autorizo)'
+  const approval = '(?:s[ií]|ok|okay|aprobar|aprueba|apruebo|aprobado|confirmo|autorizo)'
   const amountReply = answer.match(new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto(?: de)?|saldo(?: de)?)\\s+\\$?((?:\\d{1,3}(?:[.,]\\d{3})+|\\d{1,15}))[.!]*$`))
   if (amountReply) {
     const amount = Number(amountReply[1].replace(/[^\d]/g, ''))
@@ -97,8 +97,8 @@ const helpSchema = { type: 'object', additionalProperties: false,
 const HELP: Record<string, string> = {
   register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
   recharge: '¡Claro! Dime cuánto quieres cargar, por ejemplo «14 mil», y envíame el comprobante de la transferencia. Revisaremos todo antes de cargar el saldo.',
-  withdrawal: 'Te ayudo con el retiro. Dime un monto desde $10.001. Después te pediré la cuenta de destino y confirmarás ambos datos. Verificaremos el saldo disponible antes de continuar; la transferencia quedará a cargo del administrador.',
-  balance: 'Si quieres ver tu saldo actual, entra a tu cuenta de Entretenimiento El Refugio. Consultarlo por aquí no inicia una recarga. Si quieres cargar saldo, dime cuánto y te guiaré.',
+  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y consultaré tu saldo para preguntarte el monto. El mínimo es $10.001; después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
+  balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y consultaré el saldo actual antes de preguntarte el monto. Consultarlo no inicia una recarga ni un descuento.',
   status: 'Si ya tienes una solicitud en curso, te avisaré cuando cambie su estado. También puedes escribirme para consultarla.',
   general: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
 }

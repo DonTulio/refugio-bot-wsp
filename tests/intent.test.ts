@@ -17,6 +17,8 @@ test('short explicit decisions do not depend on the language model', async () =>
   assert.equal((await withApiKey.adminIntent('Ok')).decision, 'approve')
   assert.equal((await withApiKey.adminIntent('rechazo')).decision, 'reject')
   assert.deepEqual(await withApiKey.adminIntent('Si, con 10000'), { decision: 'approve', amount: 10000, reason: '' })
+  assert.deepEqual(await withApiKey.adminIntent('aprobar con 6000'), { decision: 'approve', amount: 6000, reason: '' })
+  assert.deepEqual(await withApiKey.adminIntent('aprueba por 6.000'), { decision: 'approve', amount: 6000, reason: '' })
   assert.deepEqual(await withApiKey.adminIntent('Sí, con 10.000'), { decision: 'approve', amount: 10000, reason: '' })
   assert.equal((await withApiKey.adminIntent('Sí, con 0')).decision, 'unclear')
 })

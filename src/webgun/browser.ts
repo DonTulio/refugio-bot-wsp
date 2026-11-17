@@ -170,3 +170,23 @@ export async function withdrawWebgunFunds(settings: { url: string; username: str
     await browser.close()
   }
 }
+
+export async function readWebgunBalance(settings: { url: string; username: string; password: string }, user: string): Promise<number> {
+  checkedLoginUrl(settings.url)
+  if (!/^\d{6}$/.test(user)) throw new Error('WEBGUN_USER_INVALID')
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const context = await browser.newContext({ acceptDownloads: false })
+    try {
+      context.setDefaultTimeout(15_000)
+      const page = await context.newPage()
+      const frame = await openWebgun(page, settings)
+      await frame.locator('#request-withdrawal #login-withdrawal').fill(user)
+      await frame.locator('#request-withdrawal #amount-withdrawal').click()
+      await frame.locator('#request-withdrawal .form-legend').filter({ hasText: 'Balance:' }).waitFor({ state: 'visible', timeout: 20_000 })
+      const balance = parseBalanceLegend(await frame.locator('#request-withdrawal .form-legend').innerText())
+      if (!Number.isSafeInteger(balance)) throw new Error('WEBGUN_BALANCE_UNAVAILABLE')
+      return balance
+    } finally { await context.close() }
+  } finally { await browser.close() }
+}

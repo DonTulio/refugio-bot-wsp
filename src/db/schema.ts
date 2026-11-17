@@ -117,3 +117,23 @@ export const transferSettings = mysqlTable('transfer_settings', {
   instructions: text('instructions').notNull(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 })
+
+export const pendingRechargeProofs = mysqlTable('pending_recharge_proofs', {
+  contactJid: varchar('contact_jid', { length: 100 }).primaryKey().references(() => contacts.jid),
+  sourceMessageId: varchar('source_message_id', { length: 160 }).notNull(),
+  mediaData: longtext('media_data').notNull(),
+  mediaMime: varchar('media_mime', { length: 100 }).notNull(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+}, table => [index('pending_recharge_proofs_created_idx').on(table.createdAt)])
+
+export const balanceQueries = mysqlTable('balance_queries', {
+  contactJid: varchar('contact_jid', { length: 100 }).primaryKey().references(() => contacts.jid),
+  queryId: varchar('query_id', { length: 36 }).notNull(),
+  webgunUser: varchar('webgun_user', { length: 20 }).notNull(),
+  status: mysqlEnum('status', ['pending', 'checking', 'ready', 'failed', 'consumed']).notNull(),
+  balance: bigint('balance', { mode: 'number' }),
+  attempts: int('attempts').notNull().default(0),
+  leaseUntil: timestamp('lease_until'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+}, table => [index('balance_queries_status_lease_idx').on(table.status, table.leaseUntil)])

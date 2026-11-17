@@ -1,14 +1,15 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
+import { admins, auditEvents, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { IntentAgent, amountsIn } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
 import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision } from './withdrawal.js'
 import { acceptsInvitation, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, type Incoming } from './conversation.js'
+import { latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
 const REMINDER_MS = 30 * 60 * 1000
 type Request = typeof requests.$inferSelect
@@ -39,6 +40,7 @@ export class FlowService {
   private evolution: EvolutionClient
   private running = false
   private inboundRate = new Map<string, { count: number; until: number }>()
+  private lastCacheCleanupAt = 0
 
   constructor(private config: AppConfig, private db: Database) {
     this.agent = new IntentAgent(config)
@@ -61,6 +63,34 @@ export class FlowService {
     const [row] = await this.db.select({ instructions: transferSettings.instructions }).from(transferSettings)
       .where(eq(transferSettings.id, 1)).limit(1)
     return row?.instructions.trim() ?? ''
+  }
+
+  private async cachedProof(jid: string) {
+    const [proof] = await this.db.select().from(pendingRechargeProofs)
+      .where(and(eq(pendingRechargeProofs.contactJid, jid), gt(pendingRechargeProofs.createdAt, new Date(Date.now() - 30 * 60_000))))
+      .limit(1)
+    return proof
+  }
+
+  private async rememberProof(message: Incoming): Promise<boolean> {
+    if (!message.mediaData || !message.mediaMime ||
+        !['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(message.mediaMime) ||
+        message.mediaData.length > 4_000_000) return false
+    await this.db.insert(pendingRechargeProofs).values({ contactJid: message.senderJid,
+      sourceMessageId: message.messageId, mediaData: message.mediaData, mediaMime: message.mediaMime,
+      createdAt: new Date() }).onDuplicateKeyUpdate({ set: { sourceMessageId: message.messageId,
+        mediaData: message.mediaData, mediaMime: message.mediaMime, createdAt: new Date() } })
+    return true
+  }
+
+  private async startBalanceQuery(jid: string, user: string, messageId: number) {
+    const queryId = randomUUID()
+    await this.db.delete(pendingRechargeProofs).where(eq(pendingRechargeProofs.contactJid, jid))
+    await this.db.insert(balanceQueries).values({ contactJid: jid, queryId, webgunUser: user,
+      status: 'pending', balance: null, attempts: 0, leaseUntil: null, createdAt: new Date(), updatedAt: new Date() })
+      .onDuplicateKeyUpdate({ set: { queryId, webgunUser: user, status: 'pending', balance: null,
+        attempts: 0, leaseUntil: null, createdAt: new Date(), updatedAt: new Date() } })
+    await this.queue(`client:checking-balance:${messageId}`, jid, 'Voy a consultar tu saldo actual. Dame un momento y te preguntaré cuánto quieres retirar. ✨')
   }
 
   async accept(message: Inbound): Promise<boolean> {
@@ -148,14 +178,21 @@ export class FlowService {
 
     const active = await this.pendingFor(message.senderJid)
     if (active?.status === 'collecting' && active.kind === 'recharge') {
-      const amount = validAmount(active.requestedAmount) ? active.requestedAmount : rechargeAmount(message.text ?? '')
-      if (validAmount(amount) && !validAmount(active.requestedAmount)) {
+      const stated = latestRechargeAmount(message.text ?? '')
+      const ambiguous = soundsLikeRechargeCorrection(message.text ?? '') &&
+        amountsIn(message.text ?? '').length > 1 && stated === null
+      const amount = ambiguous ? null : validAmount(stated) ? stated : active.requestedAmount
+      if (ambiguous || (validAmount(stated) && stated !== active.requestedAmount)) {
         await this.db.update(requests).set({ requestedAmount: amount, updatedAt: new Date() })
-          .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting'), isNull(requests.requestedAmount)))
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       }
       let hasProof = !!active.hasProof
-      if (message.mediaData && !hasProof) {
-        hasProof = await this.storeRechargeProof(active, message)
+      const cached = !message.mediaData && !hasProof ? await this.cachedProof(message.senderJid) : undefined
+      const proofMessage = cached ? { ...message, mediaData: cached.mediaData, mediaMime: cached.mediaMime } : message
+      if (proofMessage.mediaData && !hasProof) {
+        hasProof = await this.storeRechargeProof(active, proofMessage)
+        if (cached && hasProof) await this.db.delete(pendingRechargeProofs)
+          .where(and(eq(pendingRechargeProofs.contactJid, message.senderJid), eq(pendingRechargeProofs.sourceMessageId, cached.sourceMessageId)))
         if (!hasProof) return
       }
       if (!validAmount(amount)) {
@@ -168,9 +205,12 @@ export class FlowService {
           `Perfecto, anoté ${money(amount)} para la recarga ${active.code}. Ahora envíame una foto o archivo del comprobante de transferencia.`)
         return
       }
-      await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
+      const ready = await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
-      await this.queue(`client:proof-ok:${active.id}`, message.senderJid,
+      if (ready[0].affectedRows === 1 && active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
+        await this.adminJid(active.assignedAdminId),
+        `MONTO ACLARADO · ${active.code}\nLa recarga ahora es por ${money(amount)}. Verifica el comprobante y responde a ESTE aviso para aprobar o rechazar.`, active.id)
+      await this.queue(`client:proof-ok:${active.id}:${message.id}`, message.senderJid,
         `Gracias, recibí el comprobante de la recarga ${active.code} por ${money(amount)}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en tu cuenta.' : ' Esta fase es una simulación.'}`)
       return
     }
@@ -233,6 +273,36 @@ export class FlowService {
       return
     }
 
+    if (active?.status === 'awaiting_approval' && active.kind === 'recharge') {
+      const corrected = latestRechargeAmount(message.text ?? '')
+      if (soundsLikeRechargeCorrection(message.text ?? '') && amountsIn(message.text ?? '').length > 1 && corrected === null) {
+        const paused = await this.db.update(requests).set({ status: 'collecting', requestedAmount: null,
+          nextReminderAt: null, updatedAt: new Date() })
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
+        if (paused[0].affectedRows === 1) {
+          if (active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
+            await this.adminJid(active.assignedAdminId),
+            `MONTO POR ACLARAR · ${active.code}\nEl cliente mencionó varios montos. La recarga quedó pausada; no apruebes el aviso anterior. Te enviaré el monto aclarado.`, active.id)
+          await this.queue(`client:recharge-ambiguous:${message.id}`, message.senderJid,
+            `Mencionaste más de un monto para ${active.code}. Dime solo el monto correcto en pesos; ya guardé tu comprobante.`)
+        }
+        return
+      }
+      if (soundsLikeRechargeCorrection(message.text ?? '') && validAmount(corrected) && corrected !== active.requestedAmount) {
+        const updated = await this.db.update(requests).set({ requestedAmount: corrected,
+          nextReminderAt: new Date(Date.now() + REMINDER_MS), updatedAt: new Date() })
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
+        if (updated[0].affectedRows === 1) {
+          if (active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
+            await this.adminJid(active.assignedAdminId),
+            `MONTO CORREGIDO · ${active.code}\nEl cliente actualizó su recarga a ${money(corrected)}. El aviso anterior quedó desactualizado. Revisa el comprobante y responde a ESTE mensaje para aprobar o rechazar.`, active.id)
+          await this.queue(`client:recharge-updated:${message.id}`, message.senderJid,
+            `Anoté la corrección: tu recarga ${active.code} ahora es por ${money(corrected)}. Avisaré al administrador para que revise ese monto.`, active.id)
+        }
+        return
+      }
+    }
+
     if (active) {
       const stage = active.status === 'collecting' ? 'esperando información'
         : active.status === 'processing' ? 'en proceso' : 'pendiente de revisión'
@@ -240,7 +310,7 @@ export class FlowService {
       return
     }
     const text = (message.text ?? '').trim()
-    if (greetingOnly(text)) {
+    if (greetingOnly(text) && !message.mediaData) {
       const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       const canRegister = this.registrationIsLive(message.senderJid) || this.config.whatsappMode === 'mock'
@@ -252,19 +322,65 @@ export class FlowService {
       return
     }
     let acceptedInvite = false
-    if (acceptsInvitation(text)) {
+    if (acceptsInvitation(text) && !message.mediaData) {
       const [last] = await this.db.select({ key: outgoingMessages.dedupeKey, status: outgoingMessages.status,
         sentAt: outgoingMessages.sentAt }).from(outgoingMessages)
         .where(eq(outgoingMessages.recipientJid, message.senderJid)).orderBy(desc(outgoingMessages.id)).limit(1)
       acceptedInvite = !!last && last.status === 'sent' && !!last.sentAt &&
         last.sentAt.getTime() > Date.now() - 24 * 60 * 60 * 1000 &&
-        (last.key.startsWith('client:welcome-new:') || last.key.startsWith('client:recharge-unlinked:') || last.key.startsWith('client:withdrawal-unlinked:'))
+        (last.key.startsWith('client:welcome-new:') || last.key.startsWith('client:recharge-unlinked:') ||
+          last.key.startsWith('client:withdrawal-unlinked:') || last.key.startsWith('client:proof-unlinked:'))
     }
-    const intent = acceptedInvite ? { kind: 'registration' as const, amount: null } : await this.agent.clientIntent(text)
+    let intent = acceptedInvite ? { kind: 'registration' as const, amount: null }
+      : !text && message.mediaData ? { kind: 'other' as const, amount: null }
+        : await this.agent.clientIntent(text)
+    const [balanceQuery] = await this.db.select().from(balanceQueries)
+      .where(eq(balanceQueries.contactJid, message.senderJid)).limit(1)
+    const balanceFresh = !!balanceQuery && balanceQuery.createdAt.getTime() > Date.now() - 15 * 60_000 &&
+      ['pending', 'checking', 'ready'].includes(balanceQuery.status)
+    const standaloneAmount = rechargeAmount(text)
+    if (balanceFresh && intent.kind === 'other' && soundsLikeAmountReply(text) && validAmount(standaloneAmount)) {
+      intent = { kind: 'withdrawal', amount: standaloneAmount }
+    }
+    const proof = await this.cachedProof(message.senderJid)
+    if (proof && intent.kind === 'other' && soundsLikeRechargeCorrection(text) && validAmount(latestRechargeAmount(text))) {
+      intent = { kind: 'recharge', amount: latestRechargeAmount(text) }
+    }
     if (intent.kind === 'other') {
-      await this.queue(`client:help:${message.id}`, message.senderJid, message.mediaData
-        ? 'Recibí la imagen, pero no pude identificar qué operación necesitas. Si es una recarga, escribe en el texto de la foto «quiero recargar 14 mil».'
-        : await this.agent.helpMessage(message.text ?? ''))
+      if (message.mediaData) {
+        const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+          .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
+        if (!linked) {
+          await this.queue(`client:proof-unlinked:${message.id}`, message.senderJid,
+            'Recibí la imagen, pero todavía no veo una cuenta asociada a este WhatsApp. ¿Te gustaría crearla para empezar?')
+          return
+        }
+        if (await this.rememberProof(message)) {
+          if (balanceFresh) await this.db.update(balanceQueries).set({ status: 'consumed', updatedAt: new Date() })
+            .where(and(eq(balanceQueries.contactJid, message.senderJid), eq(balanceQueries.queryId, balanceQuery.queryId),
+              inArray(balanceQueries.status, ['pending', 'checking', 'ready'])))
+          await this.queue(`client:proof-saved:${message.id}`, message.senderJid,
+            '¡Gracias! Guardé tu comprobante para la recarga. Ahora dime cuánto transferiste; no hace falta que envíes la foto otra vez.')
+        } else await this.queue(`client:proof-invalid:${message.id}`, message.senderJid,
+          'No pude guardar esa imagen. Envíame un comprobante JPG, PNG, WebP o PDF de menor tamaño.')
+        return
+      }
+      if (balanceFresh && (balanceQuery.status === 'pending' || balanceQuery.status === 'checking')) {
+        await this.queue(`client:balance-wait:${message.id}`, message.senderJid,
+          'Todavía estoy consultando tu saldo. Te escribiré apenas tenga el dato. ✨')
+        return
+      }
+      if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null) {
+        await this.queue(`client:balance-repeat:${message.id}`, message.senderJid,
+          `Tu saldo consultado fue ${money(balanceQuery.balance)}. ¿Cuánto quieres retirar? El mínimo es $10.001.`)
+        return
+      }
+      if (proof) {
+        await this.queue(`client:proof-amount:${message.id}`, message.senderJid,
+          'Ya tengo tu comprobante. Dime el monto de la recarga en pesos, por ejemplo «14 mil» o «14.000».')
+        return
+      }
+      await this.queue(`client:help:${message.id}`, message.senderJid, await this.agent.helpMessage(text))
       return
     }
     if (intent.kind === 'registration') {
@@ -277,6 +393,9 @@ export class FlowService {
       }
     }
     if (intent.kind === 'recharge') {
+      if (balanceFresh) await this.db.update(balanceQueries).set({ status: 'consumed', updatedAt: new Date() })
+        .where(and(eq(balanceQueries.contactJid, message.senderJid), eq(balanceQueries.queryId, balanceQuery.queryId),
+          inArray(balanceQueries.status, ['pending', 'checking', 'ready'])))
       if (!this.rechargeIsLive(message.senderJid) && this.config.whatsappMode === 'evolution') {
         await this.queue(`client:recharge-disabled:${message.id}`, message.senderJid,
           'Las recargas por WhatsApp todavía no están disponibles. Te avisaremos cuando se habiliten.')
@@ -301,17 +420,33 @@ export class FlowService {
           'Los retiros por WhatsApp todavía no están disponibles. Te avisaremos cuando se habiliten.')
         return
       }
-      const amount = rechargeAmount(message.text ?? '')
-      if (!allowedWithdrawalAmount(amount)) {
-        await this.queue(`client:min:${message.id}`, message.senderJid,
-          'Para solicitar un retiro, indícame un solo monto desde $10.001, por ejemplo «retirar 12 mil».')
-        return
-      }
       const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (!linked) {
         await this.queue(`client:withdrawal-unlinked:${message.id}`, message.senderJid,
           'Todavía no veo una cuenta de Entretenimiento El Refugio asociada a este WhatsApp. ¿Te gustaría crear una para empezar?')
+        return
+      }
+      if (proof) await this.db.delete(pendingRechargeProofs).where(eq(pendingRechargeProofs.contactJid, message.senderJid))
+      const amount = rechargeAmount(text)
+      if (amount === null) {
+        if (balanceFresh && (balanceQuery.status === 'pending' || balanceQuery.status === 'checking')) {
+          await this.queue(`client:balance-wait:${message.id}`, message.senderJid,
+            'Todavía estoy consultando tu saldo. Te escribiré apenas tenga el dato. ✨')
+        } else if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null) {
+          await this.queue(`client:balance-repeat:${message.id}`, message.senderJid,
+            `Tu saldo consultado fue ${money(balanceQuery.balance)}. ¿Cuánto quieres retirar? El mínimo es $10.001.`)
+        } else await this.startBalanceQuery(message.senderJid, linked.user, message.id)
+        return
+      }
+      if (!allowedWithdrawalAmount(amount)) {
+        await this.queue(`client:min:${message.id}`, message.senderJid,
+          'El retiro debe ser desde $10.001. Dime un monto válido y te ayudo a continuar.')
+        return
+      }
+      if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null && amount > balanceQuery.balance) {
+        await this.queue(`client:balance-insufficient:${message.id}`, message.senderJid,
+          `El saldo que consulté fue ${money(balanceQuery.balance)}, así que ${money(amount)} no alcanza en este momento. Indícame un monto menor o escribe «quiero retirar» más tarde para consultar de nuevo.`)
         return
       }
       const id = randomUUID(), requestCode = code()
@@ -320,6 +455,11 @@ export class FlowService {
           await tx.insert(requests).values({ id, code: requestCode, contactJid: message.senderJid,
             kind: 'withdrawal', status: 'collecting', requestedAmount: amount })
           await tx.insert(withdrawalLocks).values({ contactJid: message.senderJid, requestId: id })
+          if (balanceFresh) await tx.update(balanceQueries).set({ status: 'consumed', updatedAt: new Date() })
+            .where(and(eq(balanceQueries.contactJid, message.senderJid), eq(balanceQueries.queryId, balanceQuery.queryId),
+              inArray(balanceQueries.status, ['pending', 'checking', 'ready'])))
+          if (balanceFresh) await tx.delete(outgoingMessages)
+            .where(and(eq(outgoingMessages.dedupeKey, `client:balance:${balanceQuery.queryId}`), eq(outgoingMessages.status, 'pending')))
         })
       } catch (error) {
         if (!duplicate(error)) throw error
@@ -336,7 +476,7 @@ export class FlowService {
       return
     }
     const amount = intent.kind === 'registration' ? 5000
-      : intent.kind === 'recharge' ? rechargeAmount(message.text ?? '')
+      : intent.kind === 'recharge' ? latestRechargeAmount(message.text ?? '')
         : validAmount(intent.amount) ? intent.amount : null
     const status = intent.kind === 'registration' ? 'awaiting_approval' : 'collecting'
     const id = randomUUID()
@@ -349,8 +489,11 @@ export class FlowService {
         `¡Qué bueno que quieras empezar! ✨ Ya envié tu solicitud de cuenta ${requestCode}. Te escribiré apenas esté lista.${this.registrationIsLive(message.senderJid) ? '' : ' Por ahora estamos haciendo una simulación; todavía no se creará la cuenta.'}`)
     } else if (intent.kind === 'recharge') {
       const instructions = await this.transferInstructions()
-      const proofReceived = message.mediaData ? await this.storeRechargeProof({ id, code: requestCode, assignedAdminId: null }, message) : false
-      if (message.mediaData && !proofReceived) return
+      const proofMessage = message.mediaData ? message : proof ? { ...message, mediaData: proof.mediaData, mediaMime: proof.mediaMime } : null
+      const proofReceived = proofMessage ? await this.storeRechargeProof({ id, code: requestCode, assignedAdminId: null }, proofMessage) : false
+      if (proof && proofReceived && !message.mediaData) await this.db.delete(pendingRechargeProofs)
+        .where(and(eq(pendingRechargeProofs.contactJid, message.senderJid), eq(pendingRechargeProofs.sourceMessageId, proof.sourceMessageId)))
+      if (proofMessage && !proofReceived) return
       if (proofReceived && validAmount(amount)) {
         await this.db.update(requests).set({ status: 'awaiting_approval',
           nextReminderAt: new Date(Date.now() + REMINDER_MS), updatedAt: new Date() })
@@ -507,6 +650,19 @@ export class FlowService {
     if (intent.decision === 'unclear') {
       await this.queue(`admin:clarify:${message.id}`, message.senderJid, `No pude confirmar tu decisión para ${target.code}. Responde «sí» para aprobar o «rechazo: motivo» para rechazar.`)
       return
+    }
+    if (target.kind === 'recharge') {
+      const [latestUpdate] = await this.db.select({ remoteMessageId: outgoingMessages.remoteMessageId,
+        status: outgoingMessages.status }).from(outgoingMessages)
+        .where(and(eq(outgoingMessages.requestId, target.id), eq(outgoingMessages.recipientJid, message.senderJid),
+          like(outgoingMessages.dedupeKey, `admin:recharge-update:${target.id}:%`)))
+        .orderBy(desc(outgoingMessages.id)).limit(1)
+      if (!updatedRechargeDecisionAllowed(latestUpdate, message.quotedMessageId,
+        intent.decision, intent.amount, target.requestedAmount)) {
+        await this.queue(`admin:stale-recharge:${message.id}`, message.senderJid,
+          `${target.code}: el cliente corrigió el monto a ${money(target.requestedAmount)}. Responde al último aviso de corrección o escribe «aprobar con ${target.requestedAmount} ${target.code}».`)
+        return
+      }
     }
     const amount = intent.amount ?? target.requestedAmount
     if (intent.decision === 'approve' && (!validAmount(amount) || (target.kind === 'withdrawal' && amount !== target.requestedAmount))) {
@@ -759,6 +915,16 @@ export class FlowService {
         .where(and(eq(outgoingMessages.id, message.id), eligible))
       if (updated[0].affectedRows !== 1) continue
       try {
+        if (message.dedupeKey.startsWith('client:balance:')) {
+          const queryId = message.dedupeKey.slice('client:balance:'.length)
+          const [query] = await this.db.select({ queryId: balanceQueries.queryId, status: balanceQueries.status })
+            .from(balanceQueries).where(eq(balanceQueries.contactJid, message.recipientJid)).limit(1)
+          if (query?.queryId !== queryId || query.status !== 'ready') {
+            await this.db.delete(outgoingMessages)
+              .where(and(eq(outgoingMessages.id, message.id), eq(outgoingMessages.status, 'sending')))
+            continue
+          }
+        }
         const body = message.encryptedBody ? unseal(message.encryptedBody, this.config.webgunMessageKey ?? '') : message.body
         const remoteMessageId = this.config.whatsappMode === 'mock' ? `mock-${message.id}`
           : message.mediaData && message.mediaMime
@@ -776,6 +942,29 @@ export class FlowService {
     }
   }
 
+  private async cleanupConversationCaches() {
+    const now = Date.now()
+    if (now - this.lastCacheCleanupAt < 60_000) return
+    this.lastCacheCleanupAt = now
+    await this.db.delete(pendingRechargeProofs)
+      .where(lt(pendingRechargeProofs.createdAt, new Date(now - 30 * 60_000)))
+    const stale = await this.db.select().from(balanceQueries).where(and(
+      inArray(balanceQueries.status, ['pending', 'checking']),
+      lt(balanceQueries.createdAt, new Date(now - 3 * 60_000)),
+      or(eq(balanceQueries.status, 'pending'), lt(balanceQueries.leaseUntil, new Date(now)))))
+      .limit(20)
+    for (const query of stale) {
+      const updated = await this.db.update(balanceQueries).set({ status: 'failed', leaseUntil: null, updatedAt: new Date() })
+        .where(and(eq(balanceQueries.contactJid, query.contactJid), eq(balanceQueries.queryId, query.queryId),
+          or(eq(balanceQueries.status, 'pending'), and(eq(balanceQueries.status, 'checking'),
+            lt(balanceQueries.leaseUntil, new Date(now))))))
+      if (updated[0].affectedRows === 1) await this.queue(`client:balance-timeout:${query.queryId}`, query.contactJid,
+        'La consulta de saldo está tardando más de lo normal. Inténtalo nuevamente en unos minutos; no se hizo ningún descuento.')
+    }
+    await this.db.delete(balanceQueries).where(and(inArray(balanceQueries.status, ['ready', 'failed', 'consumed']),
+      lt(balanceQueries.updatedAt, new Date(now - 30 * 60_000))))
+  }
+
   async tick() {
     if (this.running) return
     this.running = true
@@ -784,6 +973,7 @@ export class FlowService {
       await this.assignAndNotify()
       await this.finalizeDecisions()
       await this.reminders()
+      await this.cleanupConversationCaches()
       await this.sendOutbox()
     } finally { this.running = false }
   }
