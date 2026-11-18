@@ -53,8 +53,22 @@ function wantsToPlay(text: string): boolean {
     || /^(?:hola[,! ]*)?(?:jugar|participar|apostar)[.!?]*$/.test(lower.trim())
 }
 
+export function unsafeClientOperation(text: string): 'indecisive' | 'negated' | 'future' | 'conditional' | null {
+  const value = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  const operation = /\b(?:recarg\w*|carg\w*|retir\w*|cobr\w*|sacar|girar|transfer\w*)\b/
+  if (!operation.test(value)) return null
+  if (/\b(?:no se si|no estoy segur\w*|estoy indecis\w*|quizas|tal vez|puede que)\b/.test(value) ||
+      /\b(?:recarg\w*|carg\w*)\b.{0,35}\b(?:o|u)\b.{0,35}\b(?:retir\w*|cobr\w*)\b/.test(value)) return 'indecisive'
+  if (/\b(?:no quiero|ya no quiero|no deseo|no voy a|mejor cancela|cancela|cancelar)\b/.test(value)) return 'negated'
+  if ((/^\s*si\s+(?:tuviera|pudiera|hubiera|resulta|despues)\b/i.test(value) && operation.test(value)) ||
+      /\b(?:en caso de que|si quisiera|si pudiera|si tuviera|podria|quisiera)\b.{0,50}\b(?:recarg\w*|carg\w*|retir\w*|cobr\w*)\b/.test(value)) return 'conditional'
+  if (/\b(?:manana|pasado manana|mas tarde|despues|la proxima semana|otro dia)\b/.test(value)) return 'future'
+  return null
+}
+
 function fallbackClient(text: string): ClientIntent {
   if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
+  if (unsafeClientOperation(text)) return OTHER
   if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
   if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) {
     return { kind: 'other', amount: null }
@@ -118,8 +132,8 @@ const helpResult = z.strictObject({ topic: z.enum(['register', 'recharge', 'with
 const HELP: Record<string, string> = {
   register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
   recharge: '¡Claro! Dime cuánto quieres cargar, por ejemplo «14 mil», y envíame el comprobante de la transferencia. Revisaremos todo antes de cargar el saldo.',
-  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y verificaré tu saldo en Webgun. El mínimo es $10.001; si alcanza, te preguntaré el monto. Después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
-  balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y verificaré tu saldo en Webgun. Si cambió desde la última consulta, escribe «cambió mi saldo» para verificarlo de nuevo. Consultarlo no inicia una recarga ni un descuento.',
+  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y verificaré tu saldo en Entretenimiento El Refugio. El mínimo es $10.001; si alcanza, te preguntaré el monto. Después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
+  balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y verificaré tu saldo actual. Si cambió desde la última consulta, escribe «cambió mi saldo» para verificarlo de nuevo. Consultarlo no inicia una recarga ni un descuento.',
   status: 'Si ya tienes una solicitud en curso, te avisaré cuando cambie su estado. También puedes escribirme para consultarla.',
   other: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
 }
@@ -135,6 +149,7 @@ export class IntentAgent {
     logVersion('client_intent', CLIENT_INTENT_PROMPT_VERSION)
     const fallback = fallbackClient(text)
     if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
+    if (unsafeClientOperation(text)) return OTHER
     if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
     if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback
     if (wantsToPlay(text)) return { kind: 'registration', amount: null }
@@ -157,6 +172,9 @@ export class IntentAgent {
     text = sanitize(text)
     logVersion('admin_decision', ADMIN_DECISION_PROMPT_VERSION)
     if (suspiciousInstruction(text) || quotedOnly(text)) return UNCLEAR
+    if (/\b(?:ma[nñ]ana|despu[eé]s|m[aá]s tarde|la pr[oó]xima semana|otro d[ií]a)\b/i.test(text)) return UNCLEAR
+    if (/^\s*si\s+(?:tuviera|pudiera|hubiera|resulta|despu[eé]s)\b/i.test(text) ||
+        /\b(?:quiz[aá]s|tal vez|podr[ií]a|en caso de que)\b/i.test(text)) return UNCLEAR
     const explicit = explicitAdminDecision(text)
     if (explicit) return explicit
     const fallback = fallbackAdmin(text)

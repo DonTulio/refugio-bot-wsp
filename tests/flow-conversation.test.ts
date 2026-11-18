@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, withdrawalLocks } from '../src/db/schema.js'
+import { admins, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, withdrawalLocks } from '../src/db/schema.js'
 import { FlowService } from '../src/flow/service.js'
 import type { AppConfig } from '../src/config.js'
 import type { Database } from '../src/db/client.js'
@@ -22,6 +22,7 @@ function fixture() {
     if (table === outgoingMessages) return state.outgoing
     if (table === pendingRechargeProofs) return state.proofs
     if (table === withdrawalLocks) return state.locks
+    if (table === admins) return [{ id: 'admin-1', jid: '56911111111@s.whatsapp.net', whatsappJid: '56911111111@s.whatsapp.net' }]
     if (table === webgunAccounts) return [{ webgunUser: 'Zuca' }]
     if (table === transferSettings) return [{ instructions: 'Banco de prueba' }]
     if (table === incomingMessages || table === contacts) return []
@@ -62,11 +63,11 @@ function fixture() {
     webgunWithdrawalAllowlist: [], openaiApiKey: undefined } as unknown as AppConfig
   const flow = new FlowService(config, db as unknown as Database)
   let nextId = 1
-  async function send(text: string) {
+  async function send(text: string, mediaData: string | null = null, mediaMime: string | null = null) {
     const before = state.outgoing.length
     const id = nextId++
     const message = { id, instance: 'test', messageId: `m${id}`, senderJid: jid, text, quotedMessageId: null,
-      mediaData: null, mediaMime: null, status: 'pending', leaseUntil: null, attempts: 0,
+      mediaData, mediaMime, status: 'pending', leaseUntil: null, attempts: 0,
       createdAt: new Date() } as Incoming
     await (flow as any).receiveClient(message)
     return state.outgoing.slice(before).map(row => row.body as string)
@@ -111,6 +112,9 @@ test('QA sequence handles insufficient balance, ambiguous claims and an unfinish
   assert.match((await send(`sí ${withdrawal.code}`)).join(' '), /Verificaremos el saldo antes de descontarlo/i)
   assert.equal(withdrawal.status, 'approved')
   assert.equal(state.balances[0].balance, 11_900)
+  for (const row of state.outgoing.filter(row => row.recipientJid === jid)) {
+    assert.doesNotMatch(row.body, /WebGun/i)
+  }
 })
 
 test('a recharge with proof is retained when the customer asks to withdraw', async () => {
@@ -142,4 +146,52 @@ test('a cached proof is archived on explicit recharge cancellation', async () =>
   assert.equal(state.requests[0].hasProof, 1)
   assert.equal(state.proofs.length, 0)
   assert.equal(state.outgoing.filter(row => row.dedupeKey === 'proof:proof-2').length, 1)
+})
+
+test('indecision opens no request and later negation cancels a collecting withdrawal', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('No sé si recargar o retirar 12.000')).join(' '), /¿Quieres recargar o retirar \$12\.000\?/)
+  assert.equal(state.requests.length, 0)
+  assert.match((await send('Quiero retirar 12.000')).join(' '), /datos completos de la cuenta bancaria/i)
+  assert.equal(state.requests[0].status, 'collecting')
+  assert.equal(state.locks.length, 1)
+  assert.match((await send('No quiero retirar 12.000')).join(' '), /No se descontó saldo/i)
+  assert.equal(state.requests[0].status, 'cancelled')
+  assert.equal(state.requests[0].summary, undefined)
+  assert.equal(state.locks.length, 0)
+  await send('Quiero retirar 13.000')
+  assert.equal(state.requests[1].status, 'collecting')
+})
+
+test('a collecting withdrawal accepts only structured bank details', async () => {
+  const { state, send } = fixture()
+  await send('Quiero retirar 12.000')
+  assert.match((await send('Quiero recargar')).join(' '), /banco, tipo de cuenta y número de cuenta/i)
+  assert.equal(state.requests[0].status, 'collecting')
+  assert.equal(state.requests[0].summary, undefined)
+  assert.match((await send('Banco X, cuenta corriente 12345678')).join(' '), /confirma tu retiro/i)
+  assert.equal(state.requests[0].status, 'awaiting_client_confirmation')
+})
+
+test('photo first and corrected amount remain attached to the same recharge under review', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('Te mando el comprobante', 'encoded-proof', 'image/jpeg')).join(' '), /Guardé tu comprobante/i)
+  assert.equal(state.proofs.length, 1)
+  await send('Quiero cargar')
+  const recharge = state.requests[0]
+  assert.equal(recharge.hasProof, 1)
+  assert.equal(state.proofs.length, 0)
+  await send('14 mil')
+  assert.equal(recharge.status, 'awaiting_approval')
+  assert.equal(recharge.requestedAmount, 14_000)
+  recharge.assignedAdminId = 'admin-1'
+  assert.match((await send('Perdón, eran 12 mil')).join(' '), /\$12\.000/)
+  assert.equal(recharge.requestedAmount, 12_000)
+  assert.match(state.outgoing.at(-2)!.body, /MONTO CORREGIDO.*\$12\.000/s)
+  assert.match((await send('Quiero retirar')).join(' '), /está en revisión.*aún no está disponible/s)
+  assert.equal(recharge.status, 'awaiting_approval')
+  assert.match((await send(`cancelar recarga ${recharge.code}`)).join(' '), /comprobante queda guardado para revisión/i)
+  assert.equal(recharge.status, 'cancelled')
+  assert.equal(recharge.hasProof, 1)
+  assert.match(state.outgoing.at(-2)!.body, /No la apruebes ni cargues saldo/i)
 })

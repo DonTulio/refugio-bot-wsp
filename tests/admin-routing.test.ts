@@ -24,3 +24,24 @@ test('an unquoted yes from the administrator cannot approve the only pending req
   assert.equal(queued[0].dedupeKey, 'admin:unmatched:25')
   assert.match(queued[0].body, /Responde al mensaje de la solicitud o escribe su código/)
 })
+
+test('a future administrator approval tied to a request cannot approve it now', async () => {
+  const queued: Array<{ dedupeKey: string; body: string }> = []
+  const target = { id: 'request-1', code: 'R1234ABCD', assignedAdminId: 'assigned-admin',
+    kind: 'recharge', status: 'awaiting_approval', requestedAmount: 12_000, hasProof: 1 }
+  const db = {
+    select: () => ({ from: () => {
+      const chain = { where: () => chain, limit: async () => [target] }
+      return chain
+    } }),
+    transaction: () => { throw new Error('Una aprobación futura no debe actualizar la solicitud') },
+    insert: () => ({ values: async (row: { dedupeKey: string; body: string }) => { queued.push(row) } }),
+  } as unknown as Database
+  const flow = new FlowService({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna' } as AppConfig, db)
+  const message = { id: 26, senderJid: '56939273559@s.whatsapp.net', text: 'OK para mañana R1234ABCD',
+    quotedMessageId: null, mediaData: null } as Incoming
+  await (flow as unknown as { receiveAdmin(message: Incoming, adminId: string): Promise<void> })
+    .receiveAdmin(message, 'assigned-admin')
+  assert.equal(target.status, 'awaiting_approval')
+  assert.equal(queued[0].dedupeKey, 'admin:clarify:26')
+})

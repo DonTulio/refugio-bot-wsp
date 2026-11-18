@@ -3,11 +3,11 @@ import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, ne, or, sql } f
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, auditEvents, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
-import { IntentAgent, amountsIn } from '../agent/intent.js'
+import { IntentAgent, amountsIn, unsafeClientOperation } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
-import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision } from './withdrawal.js'
+import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination } from './withdrawal.js'
 import { acceptsInvitation, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, type Incoming } from './conversation.js'
 import { latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
@@ -28,7 +28,7 @@ function code(): string { return `R${randomBytes(4).toString('hex').toUpperCase(
 function money(amount: number | null): string { return amount === null ? 'sin monto indicado' : `$${amount.toLocaleString('es-CL')}` }
 const MIN_WITHDRAWAL = 10_001
 function insufficientBalanceMessage(balance: number): string {
-  return `Tu último saldo verificado en Webgun fue ${money(balance)}. Para retirar necesitas al menos $10.001. Si tu saldo cambió, escribe «cambió mi saldo» y lo verificaré de nuevo.`
+  return `Tu último saldo verificado en Entretenimiento El Refugio fue ${money(balance)}. Para retirar necesitas al menos $10.001. Si tu saldo cambió, escribe «cambió mi saldo» y lo verificaré de nuevo.`
 }
 function asksToCashCheque(text: string): boolean { return /\bcobr\w*\b.{0,30}\bcheque\b/i.test(text) }
 function clearWithdrawalRequest(text: string): boolean {
@@ -103,7 +103,7 @@ export class FlowService {
       status: 'pending', balance: null, attempts: 0, leaseUntil: null, createdAt: new Date(), updatedAt: new Date() })
       .onDuplicateKeyUpdate({ set: { queryId, webgunUser: user, status: 'pending', balance: null,
         attempts: 0, leaseUntil: null, createdAt: new Date(), updatedAt: new Date() } })
-    await this.queue(`client:checking-balance:${messageId}`, jid, 'Voy a verificar tu saldo actual en Webgun. Te escribiré cuando tenga el resultado. ✨')
+    await this.queue(`client:checking-balance:${messageId}`, jid, 'Voy a verificar tu saldo actual en Entretenimiento El Refugio. Te escribiré cuando tenga el resultado. ✨')
   }
 
   async accept(message: Inbound): Promise<boolean> {
@@ -191,6 +191,36 @@ export class FlowService {
 
     let active = await this.pendingFor(message.senderJid)
     const incomingText = (message.text ?? '').trim()
+    const unsafe = !message.mediaData ? unsafeClientOperation(incomingText) : null
+    if (unsafe && !(active?.kind === 'recharge' && /^cancelar\s+recarga\s+R[0-9A-F]{8}$/i.test(incomingText))) {
+      if (active?.kind === 'withdrawal' && ['collecting', 'awaiting_client_confirmation'].includes(active.status) && unsafe === 'negated' &&
+          /\b(?:retir\w*|cobr\w*|sacar|girar)\b/i.test(incomingText)) {
+        const withdrawal = active
+        const cancelled = await this.db.transaction(async tx => {
+          const updated = await tx.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
+            .where(and(eq(requests.id, withdrawal.id), inArray(requests.status, ['collecting', 'awaiting_client_confirmation'])))
+          if (updated[0].affectedRows !== 1) return false
+          await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, withdrawal.id))
+          return true
+        })
+        if (cancelled) await this.queue(`client:withdrawal-cancelled:${withdrawal.id}`, message.senderJid,
+          `Cancelé el retiro ${withdrawal.code} y liberé la solicitud. No se descontó saldo de tu cuenta.`)
+        return
+      }
+      if (active?.kind === 'recharge' && /^\s*(?:mejor\s+)?(?:cancela|cancelar)\s+(?:la\s+)?recarga\b/i.test(incomingText)) {
+        await this.queue(`client:recharge-cancel-clarify:${message.id}`, message.senderJid,
+          `Para cancelar la recarga ${active.code}, responde «cancelar recarga ${active.code}». El comprobante, si existe, quedará guardado para revisión.`)
+        return
+      }
+      const amount = amountsIn(incomingText)
+      const pendingNote = active ? ` Tu solicitud ${active.code} sigue pendiente.` : ''
+      const reply = unsafe === 'indecisive'
+        ? `¿Quieres recargar o retirar${amount.length === 1 ? ` ${money(amount[0])}` : ''}? No inicié ninguna operación nueva.${pendingNote}`
+        : unsafe === 'negated' ? `Entendido. No iniciaré esa operación.${pendingNote}`
+          : `Entendido. No iniciaré una operación para más adelante. Cuando quieras hacerla ahora, escríbeme de nuevo.${pendingNote}`
+      await this.queue(`client:operation-clarify:${message.id}`, message.senderJid, reply)
+      return
+    }
     if (active?.status === 'collecting' && active.kind === 'recharge' && !message.mediaData) {
       if (asksToCashCheque(incomingText)) {
         await this.queue(`client:cheque:${message.id}`, message.senderJid,
@@ -269,8 +299,9 @@ export class FlowService {
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
       const details = (message.text ?? '').trim()
-      if (details.length < 8) {
-        await this.queue(`client:destination:${message.id}`, message.senderJid, `Para el retiro ${active.code}, escribe tus datos de cuenta de destino en un solo mensaje.`)
+      if (!validWithdrawalDestination(details)) {
+        await this.queue(`client:destination:${message.id}`, message.senderJid,
+          `Para el retiro ${active.code}, envía banco, tipo de cuenta y número de cuenta en un solo mensaje. Si ya no quieres retirar, escribe «no quiero retirar».`)
         return
       }
       await this.db.update(requests).set({ status: 'awaiting_client_confirmation', summary: details.slice(0, 1000),
@@ -327,6 +358,22 @@ export class FlowService {
     }
 
     if (active?.status === 'awaiting_approval' && active.kind === 'recharge') {
+      if (/^cancelar\s+recarga\s+/i.test(incomingText) && incomingText.toUpperCase().endsWith(active.code)) {
+        const cancelled = await this.db.update(requests).set({ status: 'cancelled', nextReminderAt: null, updatedAt: new Date() })
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
+        if (cancelled[0].affectedRows === 1) {
+          if (active.assignedAdminId) await this.queue(`admin:recharge-cancelled:${active.id}`, await this.adminJid(active.assignedAdminId),
+            `La recarga ${active.code} fue cancelada por el cliente. No la apruebes ni cargues saldo; conserva el comprobante para revisión.`, active.id)
+          await this.queue(`client:recharge-cancelled:${active.id}`, message.senderJid,
+            `Cerré la recarga ${active.code}. El comprobante queda guardado para revisión y no se cargó saldo. Si ya transferiste dinero, contacta al administrador.`)
+        }
+        return
+      }
+      if (clearWithdrawalRequest(incomingText)) {
+        await this.queue(`client:recharge-under-review:${message.id}`, message.senderJid,
+          `Tu recarga ${active.code} con comprobante está en revisión. Ese saldo aún no está disponible para retirar. Si quieres detener la recarga, responde «cancelar recarga ${active.code}»; si prefieres esperar, te avisaré del resultado.`)
+        return
+      }
       const corrected = latestRechargeAmount(message.text ?? '')
       if (soundsLikeRechargeCorrection(message.text ?? '') && amountsIn(message.text ?? '').length > 1 && corrected === null) {
         const paused = await this.db.update(requests).set({ status: 'collecting', requestedAmount: null,
@@ -405,7 +452,7 @@ export class FlowService {
     }
     if (balanceFresh && !message.mediaData && ambiguousBalanceAmount(text) && validAmount(standaloneAmount)) {
       await this.queue(`client:balance-ambiguous:${message.id}`, message.senderJid,
-        `¿${money(standaloneAmount)} es tu saldo nuevo o el monto que quieres retirar? Responde «cambió mi saldo» para verificarlo en Webgun, o «quiero retirar ${money(standaloneAmount)}» si es el monto.`)
+        `¿${money(standaloneAmount)} es tu saldo nuevo o el monto que quieres retirar? Responde «cambió mi saldo» para verificarlo en Entretenimiento El Refugio, o «quiero retirar ${money(standaloneAmount)}» si es el monto.`)
       return
     }
     if (balanceFresh && intent.kind === 'other' && soundsLikeAmountReply(text) && validAmount(standaloneAmount)) {
@@ -516,7 +563,7 @@ export class FlowService {
       }
       if (balanceFresh && (balanceQuery.status === 'pending' || balanceQuery.status === 'checking')) {
         await this.queue(`client:balance-wait:${message.id}`, message.senderJid,
-          'Todavía estoy verificando tu saldo en Webgun. Te escribiré apenas tenga el dato; después podrás indicar el monto del retiro.')
+          'Todavía estoy verificando tu saldo en Entretenimiento El Refugio. Te escribiré apenas tenga el dato; después podrás indicar el monto del retiro.')
         return
       }
       if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null && amount > balanceQuery.balance) {

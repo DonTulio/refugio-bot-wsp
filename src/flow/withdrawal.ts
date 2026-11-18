@@ -2,6 +2,15 @@ export function allowedWithdrawalAmount(value: number | null): value is number {
   return value !== null && Number.isSafeInteger(value) && value >= 10_001 && value <= 99_999_999
 }
 
+export function validWithdrawalDestination(text: string): boolean {
+  const value = text.trim().toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  if (value.length < 16 || value.length > 1000) return false
+  if (/\b(?:no quiero|cancela|cancelar|quizas|tal vez|manana|recargar|cargar|retirar|cobrar)\b/.test(value)) return false
+  return /\b(?:banco\w*|bci|santander|estado|chile|itau|scotiabank|falabella|ripley|security|consorcio|mach|tenpo|mercado pago)\b/.test(value) &&
+    /\b(?:cuenta|cta|cuentarut)\b/.test(value) &&
+    /\b(?:corriente|vista|ahorro|rut|digital|chequera|cuentarut)\b/.test(value) && /\b\d{5,20}\b/.test(value)
+}
+
 export function clientWithdrawalDecision(text: string, code: string): 'confirm' | 'cancel' | 'unclear' {
   const answer = text.replace(new RegExp(`\\b${code}\\b`, 'gi'), '').trim().toLocaleLowerCase('es')
   if (/^(?:cancelar|cancelo|no)[.!]*$/.test(answer)) return 'cancel'
