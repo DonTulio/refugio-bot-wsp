@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, withdrawalLocks } from '../src/db/schema.js'
+import { FlowService } from '../src/flow/service.js'
+import type { AppConfig } from '../src/config.js'
+import type { Database } from '../src/db/client.js'
+import type { Incoming } from '../src/flow/conversation.js'
+
+const jid = '56912345678@s.whatsapp.net'
+
+function fixture() {
+  const state = {
+    requests: [] as Array<Record<string, any>>,
+    balances: [] as Array<Record<string, any>>,
+    outgoing: [] as Array<Record<string, any>>,
+    proofs: [] as Array<Record<string, any>>,
+    locks: [] as Array<Record<string, any>>,
+  }
+  function rows(table: unknown): Array<Record<string, any>> {
+    if (table === requests) return state.requests
+    if (table === balanceQueries) return state.balances
+    if (table === outgoingMessages) return state.outgoing
+    if (table === pendingRechargeProofs) return state.proofs
+    if (table === withdrawalLocks) return state.locks
+    if (table === webgunAccounts) return [{ webgunUser: 'Zuca' }]
+    if (table === transferSettings) return [{ instructions: 'Banco de prueba' }]
+    if (table === incomingMessages || table === contacts) return []
+    throw new Error('Tabla no simulada')
+  }
+  const db = {
+    select: () => ({ from(table: unknown) {
+      let result = rows(table)
+      if (table === requests) result = result.filter(row =>
+        ['collecting', 'awaiting_client_confirmation', 'awaiting_approval', 'approved', 'processing', 'awaiting_payout', 'needs_review'].includes(row.status))
+      const chain = {
+        where() { return chain }, orderBy() { return chain }, limit(count: number) { result = result.slice(0, count); return chain },
+        then(resolve: (value: unknown) => unknown) { return Promise.resolve(resolve(result)) },
+      }
+      return chain
+    } }),
+    insert(table: unknown) { return { values(value: Record<string, any>) {
+      const perform = () => {
+        const target = rows(table)
+        if (table === balanceQueries && target.length) Object.assign(target[0], value)
+        else if (table !== contacts) target.push({ hasProof: 0, ...value })
+        return [{ affectedRows: 1 }]
+      }
+      return { then(resolve: (value: unknown) => unknown) { return Promise.resolve(resolve(perform())) },
+        onDuplicateKeyUpdate() { return Promise.resolve(perform()) } }
+    } } },
+    update(table: unknown) { return { set(value: Record<string, any>) { return {
+      where() { return Promise.resolve([{ affectedRows: rows(table).length ? (Object.assign(rows(table).at(-1)!, value), 1) : 0 }]) },
+    } } } },
+    delete(table: unknown) { return { where() {
+      if (table !== outgoingMessages) rows(table).splice(0)
+      return Promise.resolve([{ affectedRows: 1 }])
+    } } },
+    transaction(callback: (tx: unknown) => Promise<unknown>) { return callback(db) },
+  }
+  const config = { whatsappMode: 'mock', webgunRegistrationMode: 'off', webgunRechargeMode: 'off',
+    webgunWithdrawalMode: 'off', webgunRegistrationAllowlist: [], webgunRechargeAllowlist: [],
+    webgunWithdrawalAllowlist: [], openaiApiKey: undefined } as unknown as AppConfig
+  const flow = new FlowService(config, db as unknown as Database)
+  let nextId = 1
+  async function send(text: string) {
+    const before = state.outgoing.length
+    const id = nextId++
+    const message = { id, instance: 'test', messageId: `m${id}`, senderJid: jid, text, quotedMessageId: null,
+      mediaData: null, mediaMime: null, status: 'pending', leaseUntil: null, attempts: 0,
+      createdAt: new Date() } as Incoming
+    await (flow as any).receiveClient(message)
+    return state.outgoing.slice(before).map(row => row.body as string)
+  }
+  return { state, send }
+}
+
+test('QA sequence handles insufficient balance, ambiguous claims and an unfinished recharge safely', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('Quiero cobrar')).join(' '), /verificar tu saldo/i)
+  assert.equal(state.balances[0].status, 'pending')
+  Object.assign(state.balances[0], { status: 'ready', balance: 5000 }) // Webgun result simulated in memory.
+  assert.match((await send('Ok')).join(' '), /\$5\.000.*\$10\.001/)
+  assert.doesNotMatch(state.outgoing.at(-1)!.body, /¿Cuánto quieres retirar/)
+  assert.match((await send('Quiero cobrar un cheque')).join(' '), /te refieres a retirar fondos/i)
+  assert.match((await send('Tengo 11.900')).join(' '), /saldo nuevo o el monto/i)
+  assert.equal(state.balances[0].balance, 5000)
+  assert.match((await send('Es mi saldo')).join(' '), /verificar tu saldo/i)
+  assert.equal(state.balances[0].status, 'pending')
+  Object.assign(state.balances[0], { status: 'ready', balance: 5000 })
+  assert.match((await send('Quiero retirar 11.900')).join(' '), /\$5\.000.*\$10\.001/)
+  assert.equal(state.requests.length, 0)
+
+  assert.match((await send('Quiero cargar')).join(' '), /Recarga R/)
+  const recharge = state.requests[0]
+  assert.equal(recharge.status, 'collecting')
+  assert.equal(recharge.requestedAmount, null)
+  assert.equal(recharge.hasProof, 0)
+  recharge.createdAt = new Date(Date.now() - 24 * 60 * 60_000)
+  state.balances[0].createdAt = recharge.createdAt
+  assert.match((await send('Quiero cobrar')).join(' '), /Cerré la recarga incompleta/i)
+  assert.equal(recharge.status, 'cancelled')
+  assert.equal(state.balances[0].status, 'pending')
+  assert.equal(state.requests.length, 1)
+  Object.assign(state.balances[0], { status: 'ready', balance: 11_900 })
+  assert.match((await send('Quiero retirar 11.000')).join(' '), /datos completos de la cuenta bancaria/i)
+  const withdrawal = state.requests[1]
+  assert.equal(withdrawal.status, 'collecting')
+  assert.equal(withdrawal.requestedAmount, 11_000)
+  assert.match((await send('Banco X, cuenta corriente 12345678')).join(' '), /confirma tu retiro/i)
+  assert.equal(withdrawal.status, 'awaiting_client_confirmation')
+  assert.match((await send(`sí ${withdrawal.code}`)).join(' '), /Verificaremos el saldo antes de descontarlo/i)
+  assert.equal(withdrawal.status, 'approved')
+  assert.equal(state.balances[0].balance, 11_900)
+})
+
+test('a recharge with proof is retained when the customer asks to withdraw', async () => {
+  const { state, send } = fixture()
+  state.requests.push({ id: 'proof-1', code: 'R11111111', contactJid: jid, kind: 'recharge', status: 'collecting',
+    requestedAmount: 10_000, hasProof: 1, createdAt: new Date() })
+  state.proofs.push({ contactJid: jid, sourceMessageId: 'proof-message', mediaData: 'encoded-proof',
+    mediaMime: 'image/jpeg', createdAt: new Date() })
+  assert.match((await send('Quiero retirar')).join(' '), /comprobante guardado/i)
+  assert.equal(state.requests[0].status, 'collecting')
+  assert.equal(state.balances.length, 0)
+  assert.match((await send('cancelar recarga R11111111')).join(' '), /No se cargó saldo/i)
+  assert.equal(state.requests[0].status, 'cancelled')
+  assert.equal(state.proofs.length, 1)
+  assert.match((await send('Quiero retirar')).join(' '), /verificar tu saldo/i)
+  assert.equal(state.proofs.length, 1)
+})
+
+test('a cached proof is archived on explicit recharge cancellation', async () => {
+  const { state, send } = fixture()
+  state.requests.push({ id: 'proof-2', code: 'R22222222', contactJid: jid, kind: 'recharge', status: 'collecting',
+    requestedAmount: null, hasProof: 0, createdAt: new Date() })
+  state.proofs.push({ contactJid: jid, sourceMessageId: 'proof-message', mediaData: 'encoded-proof',
+    mediaMime: 'image/jpeg', createdAt: new Date() })
+  assert.match((await send('Quiero retirar')).join(' '), /comprobante guardado/i)
+  assert.equal(state.requests[0].status, 'collecting')
+  await send('cancelar recarga R22222222')
+  assert.equal(state.requests[0].status, 'cancelled')
+  assert.equal(state.requests[0].hasProof, 1)
+  assert.equal(state.proofs.length, 0)
+  assert.equal(state.outgoing.filter(row => row.dedupeKey === 'proof:proof-2').length, 1)
+})
