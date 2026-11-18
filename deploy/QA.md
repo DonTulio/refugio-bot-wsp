@@ -91,3 +91,5 @@ curl --fail http://127.0.0.1:3000/api/health/ready
 
 Comprueba que el sitio HTTPS funciona desde una IP autorizada y que una IP no autorizada recibe 403. El perfil `webgun` incorpora el worker solo cuando se habilite una operación real y se configuren sus credenciales. Si MySQL usa TLS, añade `-f compose.qa.mysql-tls.yaml` a todos los comandos Compose y configura `MYSQL_CA_HOST_FILE` en `.env.qa`; el cliente verificará el certificado. No uses `rejectUnauthorized=false` para sortear errores de certificados.
 En el ejemplo de readiness, cambia el puerto `3000` por `QA_HOST_PORT` si elegiste otro valor, como `3110`.
+
+Las decisiones del administrador por WhatsApp deben responder al aviso de la solicitud o incluir su código `R...` en el texto. Un «sí» suelto no aprueba ninguna solicitud, incluso cuando solo haya una pendiente. Esta regla evita asociar una respuesta de otra conversación a una cuenta nueva.

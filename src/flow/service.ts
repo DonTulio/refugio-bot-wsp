@@ -611,32 +611,19 @@ export class FlowService {
 
   private async receiveAdmin(message: Incoming, adminId: string) {
     let target: Request | undefined
-    let explicitlyTargeted = false
     const codeMatch = message.text?.match(/\bR[0-9A-F]{8}\b/i)?.[0]?.toUpperCase()
     if (codeMatch) {
       [target] = await this.db.select().from(requests).where(eq(requests.code, codeMatch)).limit(1)
-      explicitlyTargeted = !!target
     }
     if (!target && message.quotedMessageId) {
       const [quoted] = await this.db.select({ requestId: outgoingMessages.requestId }).from(outgoingMessages)
         .where(and(eq(outgoingMessages.remoteMessageId, message.quotedMessageId), eq(outgoingMessages.recipientJid, message.senderJid))).limit(1)
       if (quoted?.requestId) {
         [target] = await this.db.select().from(requests).where(eq(requests.id, quoted.requestId)).limit(1)
-        explicitlyTargeted = !!target
       }
-    }
-    if (!target) {
-      const pending = await this.db.select().from(requests).where(and(eq(requests.assignedAdminId, adminId),
-        inArray(requests.status, ['awaiting_approval', 'awaiting_payout']))).limit(2)
-      if (pending.length === 1) target = pending[0]
     }
     if (target?.assignedAdminId === adminId && target.kind === 'withdrawal' &&
         (target.status === 'awaiting_payout' || target.status === 'needs_review')) {
-      if (message.mediaData && !explicitlyTargeted) {
-        await this.queue(`admin:payout-target:${message.id}`, message.senderJid,
-          `Para asociar el comprobante al retiro ${target.code}, responde al mensaje de esa solicitud o incluye su código en el texto de la imagen.`)
-        return
-      }
       const input = message.text?.replace(/\bR[0-9A-F]{8}\b/ig, '').trim() ?? ''
       await this.receivePayoutAdmin(message, target, adminId, input)
       return
