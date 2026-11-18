@@ -40,6 +40,9 @@ test('customer intent extracts only explicit amounts', async () => {
   assert.deepEqual(await agent.clientIntent('quiero cargar 14 mil'), { kind: 'recharge', amount: 14000 })
   assert.deepEqual(await agent.clientIntent('Quiero recargar 14 mio'), { kind: 'recharge', amount: 14000 })
   assert.deepEqual(await agent.clientIntent('quiero retirar 12 mil'), { kind: 'withdrawal', amount: 12000 })
+  assert.deepEqual(await agent.clientIntent('Quiero cobrar un cheque'), { kind: 'other', amount: null })
+  assert.deepEqual(await agent.clientIntent('Tengo 11.900'), { kind: 'other', amount: null })
+  assert.deepEqual(await agent.clientIntent('Mi saldo ahora es 11.900'), { kind: 'other', amount: null })
   assert.deepEqual(amountsIn('cargué 14 lucas'), [14000])
   assert.deepEqual(amountsIn('recargué 14k'), [14000])
   assert.deepEqual(amountsIn('recargué 14.000'), [14000])
@@ -56,6 +59,7 @@ test('clear intent to play starts registration without relying on the model', as
   assert.deepEqual(await withApiKey.clientIntent('quiero cargar 14 mil'), { kind: 'recharge', amount: 14000 })
   assert.deepEqual(await withApiKey.clientIntent('¿Cómo recargo?'), { kind: 'other', amount: null })
   assert.match(await agent.helpMessage('¿Cuánto saldo tengo?'), /no inicia una recarga/)
+  assert.match(await agent.helpMessage('¿Cómo retiro?'), /si alcanza, te preguntaré el monto/i)
 })
 
 test('prompt injection in customer text cannot open a financial request', async () => {

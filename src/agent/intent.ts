@@ -55,6 +55,7 @@ function wantsToPlay(text: string): boolean {
 
 function fallbackClient(text: string): ClientIntent {
   if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
+  if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
   if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) {
     return { kind: 'other', amount: null }
   }
@@ -117,8 +118,8 @@ const helpResult = z.strictObject({ topic: z.enum(['register', 'recharge', 'with
 const HELP: Record<string, string> = {
   register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
   recharge: '¡Claro! Dime cuánto quieres cargar, por ejemplo «14 mil», y envíame el comprobante de la transferencia. Revisaremos todo antes de cargar el saldo.',
-  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y consultaré tu saldo para preguntarte el monto. El mínimo es $10.001; después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
-  balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y consultaré el saldo actual antes de preguntarte el monto. Consultarlo no inicia una recarga ni un descuento.',
+  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y verificaré tu saldo en Webgun. El mínimo es $10.001; si alcanza, te preguntaré el monto. Después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
+  balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y verificaré tu saldo en Webgun. Si cambió desde la última consulta, escribe «cambió mi saldo» para verificarlo de nuevo. Consultarlo no inicia una recarga ni un descuento.',
   status: 'Si ya tienes una solicitud en curso, te avisaré cuando cambie su estado. También puedes escribirme para consultarla.',
   other: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',
 }
@@ -134,6 +135,7 @@ export class IntentAgent {
     logVersion('client_intent', CLIENT_INTENT_PROMPT_VERSION)
     const fallback = fallbackClient(text)
     if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
+    if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
     if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback
     if (wantsToPlay(text)) return { kind: 'registration', amount: null }
     if (fallback.kind === 'recharge' || fallback.kind === 'withdrawal') return fallback
