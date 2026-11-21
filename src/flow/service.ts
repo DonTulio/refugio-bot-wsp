@@ -3,7 +3,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, ne, or, sql } f
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, auditEvents, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
-import { IntentAgent, amountsIn, explicitOperationKind, suspiciousInstruction, unsafeClientOperation } from '../agent/intent.js'
+import { IntentAgent, amountsIn, defersRegistration, explicitOperationKind, suspiciousInstruction, unsafeClientOperation } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
@@ -305,6 +305,11 @@ export class FlowService {
       }
       await this.queue(`client:untrusted:${message.id}`, message.senderJid,
         'No pude procesar ese mensaje. Escríbeme de nuevo qué necesitas en una frase simple, sin instrucciones adicionales.')
+      return
+    }
+    if (defersRegistration(incomingText)) {
+      await this.queue(`client:registration-deferred:${message.id}`, message.senderJid,
+        `Entendido, no iniciaré tu registro. Cuando quieras crear tu cuenta, escríbeme «quiero jugar».${active ? ` Tu solicitud ${active.code} sigue pendiente${cancelHint(active)}.` : ''}`)
       return
     }
     const unsafe = unsafeClientOperation(incomingText)

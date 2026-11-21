@@ -9,7 +9,7 @@ import type { Incoming } from '../src/flow/conversation.js'
 
 const jid = '56912345678@s.whatsapp.net'
 
-function fixture() {
+function fixture(linked = true) {
   const state = {
     requests: [] as Array<Record<string, any>>,
     balances: [] as Array<Record<string, any>>,
@@ -24,7 +24,7 @@ function fixture() {
     if (table === pendingRechargeProofs) return state.proofs
     if (table === withdrawalLocks) return state.locks
     if (table === admins) return [{ id: 'admin-1', jid: '56911111111@s.whatsapp.net', whatsappJid: '56911111111@s.whatsapp.net' }]
-    if (table === webgunAccounts) return [{ webgunUser: 'Zuca' }]
+    if (table === webgunAccounts) return linked ? [{ webgunUser: 'Zuca' }] : []
     if (table === transferSettings) return [{ instructions: 'Banco de prueba' }]
     if (table === incomingMessages || table === contacts) return []
     throw new Error('Tabla no simulada')
@@ -75,6 +75,28 @@ function fixture() {
   }
   return { state, send }
 }
+
+test('QA: negated and future deposits never create a recharge', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('No deposites 20 mil')).join(' '), /No iniciaré esa operación/)
+  assert.match((await send('Quiero depositar 20 mil mañana')).join(' '), /cuando sea el momento/)
+  assert.equal(state.requests.length, 0)
+  assert.equal(state.balances.length, 0)
+  assert.equal(state.outgoing.filter(row => row.recipientJid !== jid).length, 0)
+  assert.match((await send('Quiero depositar 20 mil')).join(' '), /Recarga R/)
+  assert.equal(state.requests[0].requestedAmount, 20_000)
+})
+
+test('QA: new customer can defer registration despite asking to play', async () => {
+  const { state, send } = fixture(false)
+  assert.match((await send('Quiero jugar, pero no me registres todavía')).join(' '), /no iniciaré tu registro/i)
+  assert.equal(state.requests.length, 0)
+  assert.equal(state.outgoing.filter(row => row.recipientJid !== jid).length, 0)
+  await send('Quiero jugar')
+  assert.equal(state.requests.length, 1)
+  assert.equal(state.requests[0].kind, 'registration')
+  assert.equal(state.requests[0].requestedAmount, 5_000)
+})
 
 test('QA sequence handles insufficient balance, ambiguous claims and an unfinished recharge safely', async () => {
   const { state, send } = fixture()

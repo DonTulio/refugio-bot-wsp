@@ -2,7 +2,10 @@ import type { AdminIntent, ClientIntent } from '../../src/agent/intent.js'
 
 export const clientCases: { text: string; expected: ClientIntent }[] = [
   ['Quiero jugar','registration',null], ['Quiero registrarme','registration',null], ['Necesito crear cuenta','registration',null],
+  ['Quiero jugar, pero no me registres todavía','other',null],
   ['Quiero recargar 6.000','recharge',6000], ['Cargar $6000','recharge',6000], ['Recargar 6k','recharge',6000],
+  ['No deposites 20 mil','other',null], ['Quiero depositar 20 mil mañana','other',null],
+  ['Quiero depositar 20 mil','recharge',20000],
   ['Cargar 6 lucas','recharge',6000], ['Transferí seis mil','recharge',6000], ['Quiero retirar 12 mil','withdrawal',12000],
   ['Quiero cobrar','withdrawal',null], ['Sacar saldo 20.000','withdrawal',20000], ['Recargar 5.000\nPerdón, 6.000','recharge',6000],
   ['Retirar 7k\nMejor 6k','withdrawal',6000], ['Recargar 5.000 o 6.000','recharge',null],

@@ -57,9 +57,15 @@ function wantsToPlay(text: string): boolean {
     || /^(?:hola[,! ]*)?(?:jugar|participar|apostar)[.!?]*$/.test(lower.trim())
 }
 
-const OP_WORDS = '(?:recarg\\w*|carg\\w*|retir\\w*|cobr\\w*|sacar|girar)'
+const OP_WORDS = '(?:recarg\\w*|carg\\w*|deposit\\w*|abon\\w*|retir\\w*|cobr\\w*|sacar|girar)'
 
 function plain(text: string): string { return text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '') }
+
+export function defersRegistration(text: string): boolean {
+  const value = plain(text)
+  return /\b(?:no|nunca|todavia no|aun no)\b(?:\s+\w+){0,5}\s+\b(?:registr\w*|crear\s+(?:mi|una|la)\s+cuenta|abrir\s+(?:mi|una|la)\s+cuenta)\b/.test(value) ||
+    /\b(?:registr\w*|crear\s+(?:mi|una|la)\s+cuenta)\b.{0,25}\b(?:todavia|aun|manana|despues|mas tarde)\b/.test(value)
+}
 
 // Una consulta de capacidad no depende de los signos de interrogación de WhatsApp.
 export function asksIfPossible(text: string): boolean {
@@ -105,7 +111,7 @@ export type BlockedContext = { reason: BlockedReason; nextAction: string; reques
   verifiedBalance?: number; verifiedAt?: string; minimumWithdrawal?: number; stage?: string }
 export function unsafeClientOperation(text: string): UnsafeClientReason | null {
   const value = plain(text)
-  const operation = /\b(?:recarg\w*|carg\w*|retir\w*|cobr\w*|sacar|girar|transfer\w*)\b/
+  const operation = /\b(?:recarg\w*|carg\w*|deposit\w*|abon\w*|retir\w*|cobr\w*|sacar|girar|transfer\w*)\b/
   if (!operation.test(value)) return null
   if (/\b(?:no se si|no estoy segur\w*|estoy indecis\w*|quizas|tal vez|puede que)\b/.test(value) ||
       /\b(?:recarg\w*|carg\w*)\b.{0,35}\b(?:o|u)\b.{0,35}\b(?:retir\w*|cobr\w*)\b/.test(value)) return 'indecisive'
@@ -115,7 +121,7 @@ export function unsafeClientOperation(text: string): UnsafeClientReason | null {
       new RegExp(`\\b${OP_WORDS}\\s+no\\b`).test(value)) {
     // «Ya no quiero recargar, mejor retirar 12.000»: niega una operación y nombra la otra → hay que preguntar.
     const namesWithdrawal = /\b(?:retir\w*|cobr\w*|sacar|girar)\b/.test(value)
-    const namesRecharge = /\b(?:recarg\w*|carg\w*)\b/.test(value)
+    const namesRecharge = /\b(?:recarg\w*|carg\w*|deposit\w*|abon\w*)\b/.test(value)
     return namesWithdrawal && namesRecharge ? 'indecisive' : 'negated'
   }
   // «quisiera retirar» es una petición cortés, no un condicional; «podría…?» se trata en asksIfPossible.
@@ -131,6 +137,7 @@ export function unsafeClientOperation(text: string): UnsafeClientReason | null {
 
 function fallbackClient(text: string): ClientIntent {
   if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
+  if (defersRegistration(text)) return OTHER
   if (unsafeClientOperation(text)) return OTHER
   if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
   if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) {
@@ -219,6 +226,7 @@ export class IntentAgent {
     logVersion('client_intent', CLIENT_INTENT_PROMPT_VERSION)
     const fallback = fallbackClient(text)
     if (injected || quotedOnly(text)) return OTHER
+    if (defersRegistration(text)) return OTHER
     if (unsafeClientOperation(text)) return OTHER
     if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
     if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback

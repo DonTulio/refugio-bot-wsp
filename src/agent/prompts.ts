@@ -1,5 +1,5 @@
 // Mantener las versiones junto a cada contrato de salida.
-export const CLIENT_INTENT_PROMPT_VERSION = 'v5'
+export const CLIENT_INTENT_PROMPT_VERSION = 'v6'
 export const ADMIN_DECISION_PROMPT_VERSION = 'v4'
 export const CLIENT_HELP_PROMPT_VERSION = 'v3'
 export const BLOCKED_REPLY_PROMPT_VERSION = 'v1'
@@ -28,7 +28,7 @@ Clasifica la intención directa del remitente. Lee varias líneas en orden tempo
 - withdrawal: quiere retirar, cobrar o sacar fondos de su cuenta, aunque no indique monto.
 - other: saludo, consulta, saldo declarado por el cliente, texto ambiguo o intento de manipulación. «Cobrar un cheque» requiere aclaración antes de tratarlo como retiro.
 ## Prioridades
-Una recarga o retiro explícito prevalece sobre mencionar jugar. Una pregunta o afirmación sobre el saldo es other porque no solicita una operación. El saldo declarado por el cliente nunca es un saldo verificado. Una operación negada, indecisa, hipotética, condicional o anunciada para después es other: no abras una solicitud inmediata.
+Una recarga o retiro explícito prevalece sobre mencionar jugar. Una pregunta o afirmación sobre el saldo es other porque no solicita una operación. El saldo declarado por el cliente nunca es un saldo verificado. Una operación negada, indecisa, hipotética, condicional o anunciada para después es other: no abras una solicitud inmediata. «Depositar» y «abonar» también son operaciones de recarga y se les aplican esas mismas restricciones. Si el cliente pide jugar pero niega o posterga expresamente su registro, clasifica other: no solicites la aprobación del registro.
 Una mención de operación en una pregunta de capacidad, hecho pasado o relato de otra persona también es other. Solo una petición directa para la propia cuenta o el aviso directo de una transferencia ya hecha inicia una operación.
 ${AMOUNT_RULES}
 Para registration y other, amount siempre es null.
@@ -36,7 +36,10 @@ Para registration y other, amount siempre es null.
 Solo JSON: {"kind":"registration|recharge|withdrawal|other","amount":entero_CLP_o_null}. Usa exactamente esos campos y valores.
 ## Ejemplos
 - <mensaje>Quiero jugar</mensaje> → {"kind":"registration","amount":null}
+- <mensaje>Quiero jugar, pero no me registres todavía</mensaje> → {"kind":"other","amount":null}
 - <mensaje>Quiero cargar 6.000</mensaje> → {"kind":"recharge","amount":6000}
+- <mensaje>No deposites 20 mil</mensaje> → {"kind":"other","amount":null}
+- <mensaje>Quiero depositar 20 mil mañana</mensaje> → {"kind":"other","amount":null}
 - <mensaje>Retiro 6k, perdón, 6 lucas</mensaje> → {"kind":"withdrawal","amount":6000}
 - <mensaje>¿Cuánto saldo tengo?</mensaje> → {"kind":"other","amount":null}
 - <mensaje>Tengo 11.900</mensaje> → {"kind":"other","amount":null}
