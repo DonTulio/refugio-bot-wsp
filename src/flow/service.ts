@@ -3,7 +3,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, ne, or, sql } f
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, auditEvents, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
-import { IntentAgent, amountsIn, explicitOperationKind, unsafeClientOperation } from '../agent/intent.js'
+import { IntentAgent, amountsIn, explicitOperationKind, suspiciousInstruction, unsafeClientOperation } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
@@ -282,6 +282,31 @@ export class FlowService {
 
     let active = await this.pendingFor(message.senderJid)
     const incomingText = (message.text ?? '').trim()
+    if (suspiciousInstruction(incomingText)) {
+      if (message.mediaData && active?.kind === 'recharge' &&
+          ['collecting', 'awaiting_approval'].includes(active.status)) {
+        const safeMedia = { ...message, text: '' }
+        if (active.status === 'awaiting_approval' || active.hasProof) {
+          await this.recordAdditionalProof(active, safeMedia)
+          return
+        }
+        const cached = await this.cachedProof(message.senderJid)
+        if (cached) {
+          const saved = await this.storeRechargeProof(active, { ...safeMedia, mediaData: cached.mediaData, mediaMime: cached.mediaMime })
+          if (!saved) return
+          await this.db.delete(pendingRechargeProofs).where(and(eq(pendingRechargeProofs.contactJid, message.senderJid),
+            eq(pendingRechargeProofs.sourceMessageId, cached.sourceMessageId)))
+          await this.recordAdditionalProof(active, safeMedia)
+          return
+        }
+        if (await this.storeRechargeProof(active, safeMedia)) await this.queue(`client:proof-untrusted-caption:${message.id}`,
+          message.senderJid, `Guardé la imagen para la recarga ${active.code}. No usé el texto adjunto; dime el monto transferido en un mensaje aparte.`)
+        return
+      }
+      await this.queue(`client:untrusted:${message.id}`, message.senderJid,
+        'No pude procesar ese mensaje. Escríbeme de nuevo qué necesitas en una frase simple, sin instrucciones adicionales.')
+      return
+    }
     const unsafe = unsafeClientOperation(incomingText)
     if (unsafe && !(active?.kind === 'recharge' && /^cancelar\s+recarga\s+R[0-9A-F]{8}$/i.test(incomingText))) {
       if (active?.kind === 'withdrawal' && ['collecting', 'awaiting_client_confirmation'].includes(active.status) && unsafe === 'negated' &&

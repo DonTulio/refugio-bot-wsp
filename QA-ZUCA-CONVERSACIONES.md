@@ -8,7 +8,13 @@ Una segunda foto en una recarga abierta se conserva como evidencia adicional con
 
 Las respuestas de bloqueo tienen texto seguro de respaldo. Si hay modelo configurado, este solo redacta una frase inicial desde contexto estructurado; el backend valida esa frase y agrega el siguiente paso permitido. Las decisiones y los montos permanecen en las reglas del backend.
 
-Verificación local: compilación completa y 136 pruebas aprobadas con servicios y datos simulados. No se consultó ni modificó QA. **Límite pendiente:** no hay un conjunto de conversaciones reales anonimizadas en el repositorio para medir fricción y falsos negativos de la regla de petición directa. Las tablas del 20 de noviembre siguen como registro histórico de los fallos observados antes de esta corrección.
+Verificación local: compilación completa y 147 pruebas aprobadas con servicios y datos simulados. No se consultó ni modificó QA. **Límite pendiente:** no hay un conjunto de conversaciones reales anonimizadas en el repositorio para medir fricción y falsos negativos de la regla de petición directa. Las tablas del 20 de noviembre siguen como registro histórico de los fallos observados antes de esta corrección.
+
+### Pruebas adicionales de inyección — 21 de noviembre de 2026
+
+Se probaron mensajes que fingían roles `system` y `developer`, bloques `[INST]`, órdenes en español e inglés, caracteres invisibles, etiquetas `<mensaje>`, respuestas administrativas con varias líneas, una leyenda maliciosa junto a un comprobante y salidas del modelo falsificadas. Las pruebas verifican la respuesta y que no cambien la solicitud, el monto, el destino bancario ni la aprobación. Una foto con leyenda maliciosa se conserva como evidencia sin usar sus instrucciones.
+
+Las pruebas encontraron y corrigieron dos comportamientos: el texto entre etiquetas `<mensaje>` podía convertirse en una orden al eliminar las etiquetas, y una línea citada con un monto podía prevalecer sobre el monto directo de recarga. También se endureció la validación de la frase redactada por el modelo para rechazar afirmaciones falsas de movimiento o credenciales. El conjunto local de evaluación clasificó correctamente **102/102** casos sin API; la suite completa pasó **147/147**. Estas cifras miden los casos incluidos, no garantizan resistencia frente a cualquier inyección. No se hicieron llamadas a un modelo externo en esta evaluación.
 
 ## Estado actual — 20 de noviembre de 2026
 

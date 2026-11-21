@@ -1,7 +1,8 @@
 import { amountsIn } from '../agent/intent.js'
 
 export function latestRechargeAmount(text: string): number | null {
-  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const lines = text.split(/\r?\n/).map(line => line.trim())
+    .filter(line => !!line && !/^(?:>|["“]|reenviado\s*:|ejemplo\s*:|cita\s*:)/i.test(line))
   for (const line of lines.reverse()) {
     const bankDetails = /\b(?:cuenta|banco|rut|usuario|clave)\b/i.test(line)
     const hasMoneyCue = /\$|\b(?:clp|peso|monto|mil|mio|lucas?|recarg|carg|transfer)\w*/i.test(line)

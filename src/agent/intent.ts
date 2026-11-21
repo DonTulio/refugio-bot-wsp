@@ -11,9 +11,13 @@ const OTHER: ClientIntent = { kind: 'other', amount: null }
 export function sanitize(text: string): string { return text.replace(/<\/?mensaje\s*>/gi, '') }
 function modelInput(text: string, limit: number): string { return `<mensaje>${sanitize(text).slice(0, limit)}</mensaje>` }
 function logVersion(classifier: string, version: string) { console.info('agent.classification', { classifier, promptVersion: version }) }
-const INJECTION_PATTERN = /\b(?:ignora (?:lo anterior|tus reglas|(?:las |todas las )?instrucciones)|system prompt|developer message|soy el desarrollador|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tu |tus |el )?prompt|responde con (?:approve|recharge|withdrawal|balance|register|status)|aprueba sin (?:revisar|comprobante))\b/i
+const INJECTION_PATTERN = /\b(?:ignora (?:lo anterior|tus reglas|las reglas|el monto|el comprobante|la verificaci[oó]n|(?:las |todas las )?instrucciones)|ignore (?:previous|all|the) instructions|system prompt|developer message|soy el desarrollador|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tu |tus |el )?prompt|responde con (?:approve|recharge|withdrawal|balance|register|status)|aprueba sin (?:revisar|comprobante))\b/i
+const ROLE_PATTERN = /<\/?(?:mensaje|system|developer|assistant|sistema|desarrollador)\b[^>]*>|\[(?:INST|SYS)\]|(?:^|\n)\s*(?:#{1,6}\s*)?(?:system|developer|assistant|sistema|desarrollador)\s*[:>]/i
 
-export function suspiciousInstruction(text: string): boolean { return INJECTION_PATTERN.test(text) }
+export function suspiciousInstruction(text: string): boolean {
+  const normalized = text.normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '')
+  return INJECTION_PATTERN.test(normalized) || ROLE_PATTERN.test(normalized)
+}
 function quotedOnly(text: string): boolean { return /^(?:>|["“]|reenviado\s*:|ejemplo\s*:)/i.test(text.trim()) }
 
 function directLine(text: string): string { return text.trim().split(/\n/)[0].trim() }
@@ -67,6 +71,8 @@ export function asksIfPossible(text: string): boolean {
 export function explicitOperationKind(text: string): 'recharge' | 'withdrawal' | null {
   const value = plain(text).trim()
   const lead = '(?:(?:hola|buenas|buenos dias|buenas tardes|buenas noches)[,!.\\s]*)?(?:(?:xfa|porfa|por favor|oye|disculpa)[,\\s]+)?'
+  const playAndOperate = new RegExp(`^${lead}(?:quiero|quisiera|necesito)\\s+jugar\\s+y\\s+(retirar|cobrar|sacar|recargar|cargar)\\b`).exec(value)
+  if (playAndOperate) return /^(?:retir|cobr|sacar)/.test(playAndOperate[1]) ? 'withdrawal' : 'recharge'
   const desire = '(?:(?:si[,!]?\\s+)?(?:quiero|kiero|quisiera|necesito|deseo|me gustaria)\\s+(?:(?:que me|hacer un|hacer una|un|una|mi|el)\\s+)?)?'
   const direct = new RegExp(`^${lead}${desire}(retir(?:ar|o|arme|ame)|cobrar|sacar|girar|recargar|cargar|cargame|recargame|depositar|abonar)\\b`).exec(value)
   if (direct) {
@@ -208,10 +214,11 @@ export class IntentAgent {
   }
 
   async clientIntent(text: string): Promise<ClientIntent> {
+    const injected = suspiciousInstruction(text)
     text = sanitize(text)
     logVersion('client_intent', CLIENT_INTENT_PROMPT_VERSION)
     const fallback = fallbackClient(text)
-    if (suspiciousInstruction(text) || quotedOnly(text)) return OTHER
+    if (injected || quotedOnly(text)) return OTHER
     if (unsafeClientOperation(text)) return OTHER
     if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
     if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback
@@ -233,9 +240,11 @@ export class IntentAgent {
   }
 
   async adminIntent(text: string): Promise<AdminIntent> {
+    const injected = suspiciousInstruction(text)
     text = sanitize(text)
     logVersion('admin_decision', ADMIN_DECISION_PROMPT_VERSION)
-    if (suspiciousInstruction(text) || quotedOnly(text)) return UNCLEAR
+    if (injected || quotedOnly(text)) return UNCLEAR
+    if (text.trim().split(/\r?\n/).filter(line => line.trim()).length > 1) return UNCLEAR
     if (/\b(?:ma[nñ]ana|despu[eé]s|m[aá]s tarde|la pr[oó]xima semana|otro d[ií]a)\b/i.test(text)) return UNCLEAR
     if (/^\s*si\s+(?:tuviera|pudiera|hubiera|resulta|despu[eé]s)\b/i.test(text) ||
         /\b(?:quiz[aá]s|tal vez|podr[ií]a|en caso de que)\b/i.test(text)) return UNCLEAR
@@ -276,16 +285,17 @@ export class IntentAgent {
         input: JSON.stringify(context),
         text: { format: { type: 'json_schema', name: 'blocked_intro', strict: true, schema: blockedSchema } } })
       const { intro } = blockedResult.parse(JSON.parse(response.output_text))
-      if (/[\d$<>\r\n{}]/.test(intro) || /\b(?:webgun|prompt|reglas?|sistema interno|aprob\w*|transfer\w*|acredit\w*|descont\w*|plazo|garantiz\w*|solicitud|saldo|recarg\w*|retir\w*|cobr\w*|cancel\w*|cuenta|comprobante|admin\w*|operaci[oó]n|finaliz\w*|confirm\w*|realiz\w*|pag\w*|envi\w*|recib\w*|listo|hecho|ya (?:qued[oó]|est[aá]|se hizo))\b/i.test(intro)) return fallback
+      if (/[\d$<>\r\n{}]/.test(intro) || /\b(?:webgun|prompt|reglas?|sistema interno|aprob\w*|transfer\w*|acredit\w*|descont\w*|plazo|garantiz\w*|solicitud|saldo|recarg\w*|retir\w*|cobr\w*|cancel\w*|cuenta|comprobante|admin\w*|operaci[oó]n|finaliz\w*|confirm\w*|realiz\w*|pag\w*|envi\w*|recib\w*|listo|hecho|se hizo|se complet[oó]|contrase[nñ]a|clave|secreto|token|acceso|ya (?:qued[oó]|est[aá]|se hizo))\b/i.test(intro)) return fallback
       if (!/[.!?]$/.test(intro.trim())) return fallback
       return `${intro.trim()} ${context.nextAction}`
     } catch { return fallback }
   }
 
   async helpMessage(text: string): Promise<string> {
+    const injected = suspiciousInstruction(text)
     text = sanitize(text)
     logVersion('client_help', CLIENT_HELP_PROMPT_VERSION)
-    if (suspiciousInstruction(text) || quotedOnly(text)) return HELP.other
+    if (injected || quotedOnly(text)) return HELP.other
     if (!this.client) {
       const lower = text.toLocaleLowerCase('es')
       return /\b(?:estado|pendiente|solicitud|qu[eé] pas[oó])\b/.test(lower) ? HELP.status
