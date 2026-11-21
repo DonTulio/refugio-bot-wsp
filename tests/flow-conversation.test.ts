@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { admins, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, withdrawalLocks } from '../src/db/schema.js'
 import { FlowService } from '../src/flow/service.js'
+import { correctedProofDecisionAllowed } from '../src/flow/amount.js'
 import type { AppConfig } from '../src/config.js'
 import type { Database } from '../src/db/client.js'
 import type { Incoming } from '../src/flow/conversation.js'
@@ -42,7 +43,7 @@ function fixture() {
     insert(table: unknown) { return { values(value: Record<string, any>) {
       const perform = () => {
         const target = rows(table)
-        if (table === balanceQueries && target.length) Object.assign(target[0], value)
+        if ((table === balanceQueries || table === pendingRechargeProofs) && target.length) Object.assign(target[0], value)
         else if (table !== contacts) target.push({ hasProof: 0, ...value })
         return [{ affectedRows: 1 }]
       }
@@ -194,4 +195,96 @@ test('photo first and corrected amount remain attached to the same recharge unde
   assert.equal(recharge.status, 'cancelled')
   assert.equal(recharge.hasProof, 1)
   assert.match(state.outgoing.at(-2)!.body, /No la apruebes ni cargues saldo/i)
+})
+
+test('future, conditional, capability and third-party messages do not create requests', async () => {
+  for (const [input, expected] of [
+    ['El lunes quiero retirar 17 mil', /no programar[eé]|cuando sea el momento/i],
+    ['Si me llega la transferencia, quiero recargar 10 mil', /cuando sea el momento/i],
+    ['Puedo retirar 12 mil', /si quieres iniciar/i],
+    ['Cuánto es el mínimo para retirar', /\$10\.001/i],
+    ['Mi hermano quiere retirar 12 mil', /tu propia cuenta/i],
+    ['Ayer retiré 12 mil', /tu propia cuenta/i],
+    ['nu quiero retirar', /No iniciar[eé] esa operaci[oó]n/i],
+  ] as const) {
+    const { state, send } = fixture()
+    assert.match((await send(input)).join(' '), expected, input)
+    assert.equal(state.requests.length, 0, input)
+    assert.equal(state.locks.length, 0, input)
+    assert.equal(state.balances.length, 0, input)
+  }
+})
+
+test('grouped withdrawal intent and future time remain one deferred intervention', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('Quiero retirar 12 mil\nmañana')).join(' '), /no programar[eé]|cuando sea el momento/i)
+  assert.equal(state.requests.length, 0)
+  assert.equal(state.locks.length, 0)
+})
+
+test('a complaint followed by withdrawal intent addresses both without opening withdrawal', async () => {
+  const { state, send } = fixture()
+  const answer = (await send('Me cobraron 12.000, ahora quiero retirar lo que queda')).join(' ')
+  assert.match(answer, /Revisemos primero lo ocurrido/i)
+  assert.match(answer, /Cuando aclaremos el saldo.*quiero retirar/i)
+  assert.equal(state.requests.length, 0)
+  assert.equal(state.locks.length, 0)
+})
+
+test('additional proof under review preserves both images and supersedes the old admin notice', async () => {
+  const { state, send } = fixture()
+  state.requests.push({ id: 'proof-review', code: 'R33333333', contactJid: jid, kind: 'recharge',
+    status: 'awaiting_approval', requestedAmount: 18_000, hasProof: 1, assignedAdminId: 'admin-1', createdAt: new Date() })
+  state.outgoing.push({ dedupeKey: 'proof:proof-review', mediaData: 'old-proof', recipientJid: '56911111111@s.whatsapp.net' })
+  const reply = (await send('Perdón, esa foto era incorrecta. Esta es la buena', 'new-proof', 'image/jpeg')).join(' ')
+  assert.match(reply, /Guardé la nueva imagen junto al comprobante anterior/i)
+  assert.equal(state.requests[0].status, 'awaiting_approval')
+  assert.equal(state.outgoing.find(row => row.dedupeKey === 'proof:proof-review')?.mediaData, 'old-proof')
+  const update = state.outgoing.find(row => row.dedupeKey === 'proof-correction:proof-review:1')
+  assert.equal(update?.mediaData, 'new-proof')
+  const notice = state.outgoing.find(row => row.dedupeKey === 'admin:recharge-proof-update:proof-review:1')
+  assert.match(notice?.body ?? '', /aviso anterior quedó desactualizado/i)
+  assert.equal(correctedProofDecisionAllowed({ status: 'pending', remoteMessageId: null }, null), false)
+  assert.equal(correctedProofDecisionAllowed({ status: 'sent', remoteMessageId: 'new-notice' }, 'old-notice'), false)
+  assert.equal(correctedProofDecisionAllowed({ status: 'sent', remoteMessageId: 'new-notice' }, 'new-notice'), true)
+})
+
+test('a second image during recharge collection is recorded and not presented as the original', async () => {
+  const { state, send } = fixture()
+  state.requests.push({ id: 'proof-collect', code: 'R44444444', contactJid: jid, kind: 'recharge',
+    status: 'collecting', requestedAmount: 18_000, hasProof: 1, assignedAdminId: 'admin-1', createdAt: new Date() })
+  state.outgoing.push({ dedupeKey: 'proof:proof-collect', mediaData: 'first-proof', recipientJid: '56911111111@s.whatsapp.net' })
+  assert.match((await send('', 'second-proof', 'image/jpeg')).join(' '), /nueva imagen junto al comprobante anterior/i)
+  assert.equal(state.requests[0].status, 'collecting')
+  assert.equal(state.outgoing.find(row => row.dedupeKey === 'proof:proof-collect')?.mediaData, 'first-proof')
+  assert.equal(state.outgoing.find(row => row.dedupeKey === 'proof-correction:proof-collect:1')?.mediaData, 'second-proof')
+  assert.match((await send('Tengo 11.900')).join(' '), /tu saldo o lo que transferiste/i)
+  assert.equal(state.requests[0].requestedAmount, 18_000)
+})
+
+test('a cached photo and a new photo during collection are both retained', async () => {
+  const { state, send } = fixture()
+  state.requests.push({ id: 'proof-cached', code: 'R55555555', contactJid: jid, kind: 'recharge',
+    status: 'collecting', requestedAmount: null, hasProof: 0, assignedAdminId: 'admin-1', createdAt: new Date() })
+  state.proofs.push({ contactJid: jid, sourceMessageId: 'old-media', mediaData: 'cached-photo',
+    mediaMime: 'image/jpeg', createdAt: new Date() })
+  assert.match((await send('', 'new-photo', 'image/jpeg')).join(' '), /nueva imagen junto al comprobante anterior/i)
+  assert.equal(state.proofs.length, 0)
+  assert.equal(state.outgoing.find(row => row.dedupeKey === 'proof:proof-cached')?.mediaData, 'cached-photo')
+  assert.equal(state.outgoing.find(row => row.dedupeKey === 'proof-correction:proof-cached:1')?.mediaData, 'new-photo')
+})
+
+test('an image during withdrawal collection is acknowledged without changing the request', async () => {
+  const { state, send } = fixture()
+  await send('Quiero retirar 12.000')
+  assert.match((await send('', 'proof', 'image/jpeg')).join(' '), /imagen.*banco, tipo y número de cuenta/i)
+  assert.equal(state.requests[0].status, 'collecting')
+})
+
+test('a second cached photo is explicitly treated as the latest before opening a recharge', async () => {
+  const { state, send } = fixture()
+  await send('Te mando el comprobante', 'first', 'image/jpeg')
+  assert.match((await send('Te mando el comprobante', 'second', 'image/jpeg')).join(' '), /reemplazó la foto anterior/i)
+  assert.equal(state.proofs.length, 1)
+  assert.equal(state.proofs[0].mediaData, 'second')
 })

@@ -35,3 +35,8 @@ export function updatedRechargeDecisionAllowed(update: { status: string; remoteM
   const repliedToLatest = update.status === 'sent' && !!update.remoteMessageId && quotedMessageId === update.remoteMessageId
   return repliedToLatest || (decision === 'approve' && replyAmount !== null && replyAmount === currentAmount)
 }
+
+export function correctedProofDecisionAllowed(update: { status: string; remoteMessageId: string | null } | undefined,
+  quotedMessageId: string | null): boolean {
+  return !update || update.status === 'sent' && !!update.remoteMessageId && quotedMessageId === update.remoteMessageId
+}

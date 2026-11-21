@@ -1,7 +1,7 @@
 import OpenAI from 'openai'
 import { z } from 'zod'
 import type { AppConfig } from '../config.js'
-import { ADMIN_DECISION_PROMPT, ADMIN_DECISION_PROMPT_VERSION, CLIENT_HELP_PROMPT, CLIENT_HELP_PROMPT_VERSION, CLIENT_INTENT_PROMPT, CLIENT_INTENT_PROMPT_VERSION } from './prompts.js'
+import { ADMIN_DECISION_PROMPT, ADMIN_DECISION_PROMPT_VERSION, BLOCKED_REPLY_PROMPT, BLOCKED_REPLY_PROMPT_VERSION, CLIENT_HELP_PROMPT, CLIENT_HELP_PROMPT_VERSION, CLIENT_INTENT_PROMPT, CLIENT_INTENT_PROMPT_VERSION } from './prompts.js'
 
 export type ClientIntent = { kind: 'registration' | 'recharge' | 'withdrawal' | 'other'; amount: number | null }
 export type AdminIntent = { decision: 'approve' | 'reject' | 'unclear'; amount: number | null; reason: string }
@@ -53,17 +53,74 @@ function wantsToPlay(text: string): boolean {
     || /^(?:hola[,! ]*)?(?:jugar|participar|apostar)[.!?]*$/.test(lower.trim())
 }
 
-export function unsafeClientOperation(text: string): 'indecisive' | 'negated' | 'future' | 'conditional' | null {
-  const value = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+const OP_WORDS = '(?:recarg\\w*|carg\\w*|retir\\w*|cobr\\w*|sacar|girar)'
+
+function plain(text: string): string { return text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '') }
+
+// Una consulta de capacidad no depende de los signos de interrogación de WhatsApp.
+export function asksIfPossible(text: string): boolean {
+  const value = plain(text)
+  return /^(?:[¿?\s]*(?:puedo|podria|podre|se puede|se podra|es posible|puedes|pueden|queria saber|cuanto|hay minimo|se demora|y si)\b)/.test(value) &&
+    new RegExp(`\\b${OP_WORDS}\\b`).test(value)
+}
+
+export function explicitOperationKind(text: string): 'recharge' | 'withdrawal' | null {
+  const value = plain(text).trim()
+  const lead = '(?:(?:hola|buenas|buenos dias|buenas tardes|buenas noches)[,!.\\s]*)?(?:(?:xfa|porfa|por favor|oye|disculpa)[,\\s]+)?'
+  const desire = '(?:(?:si[,!]?\\s+)?(?:quiero|kiero|quisiera|necesito|deseo|me gustaria)\\s+(?:(?:que me|hacer un|hacer una|un|una|mi|el)\\s+)?)?'
+  const direct = new RegExp(`^${lead}${desire}(retir(?:ar|o|arme|ame)|cobrar|sacar|girar|recargar|cargar|cargame|recargame|depositar|abonar)\\b`).exec(value)
+  if (direct) {
+    if (direct[1] === 'sacar' && /^(?:\s+(?:una?\s+|la\s+|mi\s+)?(?:duda|consulta|pregunta|cita|foto|captura|copia)\b)/.test(value.slice(direct[0].length))) return null
+    return /^(?:retir|cobr|sacar|girar)/.test(direct[1]) ? 'withdrawal' : 'recharge'
+  }
+  if (/^(?:ya\s+)?(?:cargue|transferi|deposite|abone|hice\s+(?:la|una)\s+(?:transferencia|recarga|carga|deposito))\b/.test(value)) return 'recharge'
+  return null
+}
+
+// Reclamos o hechos pasados («me cobraron…», «no pude retirar…»): no piden una operación nueva.
+function reportsProblem(value: string): boolean {
+  return /\b(?:me\s+)?(?:cobraron|cargaron|retiraron|descontaron|depositaron)\b/.test(value) ||
+    /\bno\s+(?:me\s+)?(?:llego|llegaron|aparece|aparecen|pude|pudo|he podido|logro|logre|puedo)\b/.test(value) ||
+    /\b(?:no ha llegado|no han llegado|todavia no (?:llega|aparece))\b/.test(value)
+}
+
+// Datos de destino («cuenta rut 12.345.678-9, 123456789012») nunca son una operación nueva.
+export function looksLikeAccountData(text: string): boolean {
+  const value = plain(text)
+  const digits = value.replace(/\D/g, '').length
+  const hasBankWord = /\b(?:rut|banco|cuenta|vista|corriente|ahorro|bci|santander|estado|falabella|ripley|scotiabank|itau|tenpo|mach|mercado ?pago)\b/.test(value)
+  const hasRut = /\b\d{1,2}\.?\d{3}\.?\d{3}\s*-\s*[\dk]\b/.test(value)
+  return (hasBankWord && digits >= 8) || hasRut
+}
+
+export type UnsafeClientReason = 'indecisive' | 'negated' | 'future' | 'conditional' | 'problem' | 'possibility' | 'third_party' | 'past' | 'not_explicit'
+export type BlockedReason = UnsafeClientReason | 'minimum_withdrawal' | 'insufficient_balance' | 'recharge_review' | 'operation_disabled'
+export type BlockedContext = { reason: BlockedReason; nextAction: string; requestCode?: string;
+  verifiedBalance?: number; verifiedAt?: string; minimumWithdrawal?: number; stage?: string }
+export function unsafeClientOperation(text: string): UnsafeClientReason | null {
+  const value = plain(text)
   const operation = /\b(?:recarg\w*|carg\w*|retir\w*|cobr\w*|sacar|girar|transfer\w*)\b/
   if (!operation.test(value)) return null
   if (/\b(?:no se si|no estoy segur\w*|estoy indecis\w*|quizas|tal vez|puede que)\b/.test(value) ||
       /\b(?:recarg\w*|carg\w*)\b.{0,35}\b(?:o|u)\b.{0,35}\b(?:retir\w*|cobr\w*)\b/.test(value)) return 'indecisive'
-  if (/\b(?:no quiero|ya no quiero|no deseo|no voy a|mejor cancela|cancela|cancelar)\b/.test(value)) return 'negated'
-  if ((/^\s*si\s+(?:tuviera|pudiera|hubiera|resulta|despues)\b/i.test(value) && operation.test(value)) ||
-      /\b(?:en caso de que|si quisiera|si pudiera|si tuviera|podria|quisiera)\b.{0,50}\b(?:recarg\w*|carg\w*|retir\w*|cobr\w*)\b/.test(value)) return 'conditional'
-  if (/\b(?:manana|pasado manana|mas tarde|despues|la proxima semana|otro dia)\b/.test(value)) return 'future'
-  return null
+  if (reportsProblem(value)) return 'problem'
+  if (/\b(?:no quiero|ya no quiero|no deseo|no voy a|mejor cancela|cancela|cancelar|nu quiero|no kiero|no kero|no quero)\b/.test(value) ||
+      new RegExp(`\\b(?:no|nada de|nunca|tampoco|jamas|sin)\\b(?:\\s+\\w+){0,3}?\\s+${OP_WORDS}\\b`).test(value) ||
+      new RegExp(`\\b${OP_WORDS}\\s+no\\b`).test(value)) {
+    // «Ya no quiero recargar, mejor retirar 12.000»: niega una operación y nombra la otra → hay que preguntar.
+    const namesWithdrawal = /\b(?:retir\w*|cobr\w*|sacar|girar)\b/.test(value)
+    const namesRecharge = /\b(?:recarg\w*|carg\w*)\b/.test(value)
+    return namesWithdrawal && namesRecharge ? 'indecisive' : 'negated'
+  }
+  // «quisiera retirar» es una petición cortés, no un condicional; «podría…?» se trata en asksIfPossible.
+  if ((/^\s*si\s+(?:me|tuviera|pudiera|hubiera|resulta|despues)\b/.test(value) && operation.test(value)) ||
+      /\b(?:en caso de que|si quisiera|si pudiera|si tuviera|cuando|apenas|en cuanto)\b.{0,80}\b(?:recarg\w*|carg\w*|retir\w*|cobr\w*)\b/.test(value)) return 'conditional'
+  if (/\b(?:manana|pasado manana|mas tarde|despues|la proxima semana|otro dia|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|\d{1,2})|hoy en la noche|a fin de mes|dentro de|en \d+ dias|por ahora no|no ahora|no todavia)\b/.test(value)) return 'future'
+  if (asksIfPossible(text)) return 'possibility'
+  if (/\b(?:mi|un|una)\s+(?:hermano|hermana|amigo|amiga|familiar|pareja|hijo|hija)\b.{0,45}\b(?:quiere|necesita|desea)\b/.test(value)) return 'third_party'
+  if (/\b(?:ayer|anteayer|ya)\b.{0,20}\b(?:retire|cobre|saque|gire)\b/.test(value) ||
+      /\bayer\b.{0,30}\b(?:recargue|cargue|transferi|deposite)\b/.test(value)) return 'past'
+  return explicitOperationKind(text) ? null : 'not_explicit'
 }
 
 function fallbackClient(text: string): ClientIntent {
@@ -73,10 +130,13 @@ function fallbackClient(text: string): ClientIntent {
   if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) {
     return { kind: 'other', amount: null }
   }
+  if (looksLikeAccountData(text) && !/\b(?:quiero|necesito|quisiera|deseo)\b/i.test(text)) return OTHER
   const lower = text.toLocaleLowerCase('es')
-  const kind = /retir|sacar|girar|cobr/.test(lower) ? 'withdrawal'
-    : /recarg|carg|transfer|deposit|abon/.test(lower) ? 'recharge'
+  // Límite de palabra al inicio: «descargar», «encargar» o «sacar una duda» no son recargas ni retiros.
+  const kind = explicitOperationKind(text) ?? (/\b(?:retir|cobr)\w*|\b(?:sacar|girar)\b/.test(lower) ? 'withdrawal'
+    : /\b(?:recarg|carg|transfer|deposit|abon)\w*/.test(lower) ? 'recharge'
       : /registr|crear|nueva cuenta|abrir cuenta/.test(lower) || wantsToPlay(text) ? 'registration' : 'other'
+    )
   const values = amountsIn(text)
   const corrected = /\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)
   return { kind, amount: kind === 'recharge' || kind === 'withdrawal' ? (values.length === 1 ? values[0] : corrected ? values.at(-1) ?? null : null) : null }
@@ -125,9 +185,12 @@ const adminSchema = { type: 'object', additionalProperties: false,
 const helpSchema = { type: 'object', additionalProperties: false,
   properties: { topic: { type: 'string', enum: ['register', 'recharge', 'withdrawal', 'balance', 'status', 'other'] } },
   required: ['topic'] } as const
+const blockedSchema = { type: 'object', additionalProperties: false,
+  properties: { intro: { type: 'string' } }, required: ['intro'] } as const
 const clientResult = z.strictObject({ kind: z.enum(['registration', 'recharge', 'withdrawal', 'other']), amount: z.number().int().positive().safe().nullable() })
 const adminResult = z.strictObject({ decision: z.enum(['approve', 'reject', 'unclear']), amount: z.number().int().positive().safe().nullable(), reason: z.string() })
 const helpResult = z.strictObject({ topic: z.enum(['register', 'recharge', 'withdrawal', 'balance', 'status', 'other']) })
+const blockedResult = z.strictObject({ intro: z.string().min(8).max(140) })
 
 const HELP: Record<string, string> = {
   register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
@@ -164,6 +227,7 @@ export class IntentAgent {
       const candidates = amountsIn(text)
       const corrected = /\b(?:perd[oó]n|corrij|correcci[oó]n|quise decir|en realidad|mejor)\b/i.test(text)
       const amount = candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null
+      if ((parsed.kind === 'recharge' || parsed.kind === 'withdrawal') && parsed.kind !== explicitOperationKind(text)) return OTHER
       return { kind: parsed.kind, amount: parsed.kind === 'recharge' || parsed.kind === 'withdrawal' ? amount : null }
     } catch { return OTHER }
   }
@@ -200,6 +264,22 @@ export class IntentAgent {
     const safe = cleanReason(reason)
     if (!safe) return 'El administrador rechazó tu solicitud. Si necesitas más detalles, escríbenos y te ayudamos.'
     return `El administrador rechazó tu solicitud. Motivo: ${safe}. Si necesitas aclararlo, escríbenos y te ayudamos.`
+  }
+
+  async blockedReply(context: BlockedContext, fallback: string): Promise<string> {
+    if (!this.client) return fallback
+    logVersion('blocked_reply', BLOCKED_REPLY_PROMPT_VERSION)
+    try {
+      const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
+        reasoning: { effort: 'none' }, temperature: 0, max_output_tokens: 90,
+        instructions: BLOCKED_REPLY_PROMPT,
+        input: JSON.stringify(context),
+        text: { format: { type: 'json_schema', name: 'blocked_intro', strict: true, schema: blockedSchema } } })
+      const { intro } = blockedResult.parse(JSON.parse(response.output_text))
+      if (/[\d$<>\r\n{}]/.test(intro) || /\b(?:webgun|prompt|reglas?|sistema interno|aprob\w*|transfer\w*|acredit\w*|descont\w*|plazo|garantiz\w*|solicitud|saldo|recarg\w*|retir\w*|cobr\w*|cancel\w*|cuenta|comprobante|admin\w*|operaci[oó]n|finaliz\w*|confirm\w*|realiz\w*|pag\w*|envi\w*|recib\w*|listo|hecho|ya (?:qued[oó]|est[aá]|se hizo))\b/i.test(intro)) return fallback
+      if (!/[.!?]$/.test(intro.trim())) return fallback
+      return `${intro.trim()} ${context.nextAction}`
+    } catch { return fallback }
   }
 
   async helpMessage(text: string): Promise<string> {

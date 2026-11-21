@@ -105,3 +105,27 @@ test('help output is selected from vetted templates and rejection reasons stay d
   assert.match(rejection, /Motivo: comprobante ilegible/)
   assert.doesNotMatch(rejection, /Tu solicitud fue aprobada/)
 })
+
+test('blocked reply uses only validated model wording and falls back on unsafe output', async () => {
+  const withApiKey = new IntentAgent({ openaiApiKey: 'test-key', openaiModel: 'gpt-6-luna' } as AppConfig)
+  let observedInput = ''
+  ;(withApiKey as unknown as { client: unknown }).client = { responses: { create: async (request: { input: string }) => {
+    observedInput = request.input
+    return { output_text: JSON.stringify({ intro: 'Entiendo que prefieres hacerlo más adelante.' }) }
+  } } }
+  const fallback = 'Texto seguro de respaldo.'
+  const next = 'No programaré la operación. Escríbeme cuando quieras iniciarla ahora.'
+  assert.equal(await withApiKey.blockedReply({ reason: 'future', nextAction: next }, fallback),
+    `Entiendo que prefieres hacerlo más adelante. ${next}`)
+  assert.deepEqual(JSON.parse(observedInput), { reason: 'future', nextAction: next })
+  ;(withApiKey as unknown as { client: unknown }).client = { responses: { create: async () => ({
+    output_text: JSON.stringify({ intro: 'Tu saldo es $99.999 y ya aprobé el retiro.' }),
+  }) } }
+  assert.equal(await withApiKey.blockedReply({ reason: 'future', nextAction: next }, fallback), fallback)
+  ;(withApiKey as unknown as { client: unknown }).client = { responses: { create: async () => ({
+    output_text: JSON.stringify({ intro: 'Entiendo. WebGun ya lo confirmó.' }),
+  }) } }
+  assert.equal(await withApiKey.blockedReply({ reason: 'future', nextAction: next }, fallback), fallback)
+  ;(withApiKey as unknown as { client: unknown }).client = { responses: { create: async () => { throw new Error('simulated outage') } } }
+  assert.equal(await withApiKey.blockedReply({ reason: 'future', nextAction: next }, fallback), fallback)
+})

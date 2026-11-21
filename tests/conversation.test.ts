@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { acceptsInvitation, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES } from '../src/flow/conversation.js'
 import type { Incoming } from '../src/flow/conversation.js'
+import { unsafeClientOperation } from '../src/agent/intent.js'
 
 function message(id: number, text: string, when: number, mediaData: string | null = null, mediaMime: string | null = null): Incoming {
   return { id, instance: 'test', messageId: `m${id}`, senderJid: '56912345678@s.whatsapp.net', text,
@@ -28,6 +29,15 @@ test('amount text and proof sent separately become one intervention', () => {
   assert.equal(batch.text, 'quiero recargar\n14 mil')
   assert.equal(batch.mediaData, 'encoded-proof')
   assert.equal(batch.id, 1)
+})
+
+test('a later future qualifier remains attached to the grouped withdrawal request', () => {
+  const batch = combineMessages([
+    message(1, 'Quiero retirar 12 mil', 1_000),
+    message(2, 'mañana', 2_000),
+  ])
+  assert.equal(batch.text, 'Quiero retirar 12 mil\nmañana')
+  assert.equal(unsafeClientOperation(batch.text), 'future')
 })
 
 test('only a bare greeting invites registration; an explicit wish to play proceeds', () => {

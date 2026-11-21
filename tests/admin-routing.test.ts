@@ -4,6 +4,7 @@ import type { AppConfig } from '../src/config.js'
 import type { Database } from '../src/db/client.js'
 import type { Incoming } from '../src/flow/conversation.js'
 import { FlowService } from '../src/flow/service.js'
+import { outgoingMessages, requests } from '../src/db/schema.js'
 
 test('an unquoted yes from the administrator cannot approve the only pending request', async () => {
   const queued: Array<{ dedupeKey: string; body: string }> = []
@@ -44,4 +45,27 @@ test('a future administrator approval tied to a request cannot approve it now', 
     .receiveAdmin(message, 'assigned-admin')
   assert.equal(target.status, 'awaiting_approval')
   assert.equal(queued[0].dedupeKey, 'admin:clarify:26')
+})
+
+test('an old administrator notice cannot approve after a second proof arrives', async () => {
+  const queued: Array<{ dedupeKey: string; body: string }> = []
+  const target = { id: 'request-2', code: 'R87654321', assignedAdminId: 'assigned-admin',
+    kind: 'recharge', status: 'awaiting_approval', requestedAmount: 18_000, hasProof: 1 }
+  const db = {
+    select: () => ({ from(table: unknown) {
+      const rows = table === requests ? [target] : table === outgoingMessages
+        ? [{ status: 'sent', remoteMessageId: 'new-proof-notice' }] : []
+      const chain = { where: () => chain, orderBy: () => chain, limit: async () => rows }
+      return chain
+    } }),
+    transaction: () => { throw new Error('No debe aprobarse desde el aviso anterior') },
+    insert: () => ({ values: async (row: { dedupeKey: string; body: string }) => { queued.push(row) } }),
+  } as unknown as Database
+  const flow = new FlowService({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna' } as AppConfig, db)
+  const message = { id: 27, senderJid: '56939273559@s.whatsapp.net', text: 'sí R87654321',
+    quotedMessageId: 'old-notice', mediaData: null } as Incoming
+  await (flow as unknown as { receiveAdmin(message: Incoming, adminId: string): Promise<void> })
+    .receiveAdmin(message, 'assigned-admin')
+  assert.equal(queued[0].dedupeKey, 'admin:stale-proof:27')
+  assert.equal(target.status, 'awaiting_approval')
 })
