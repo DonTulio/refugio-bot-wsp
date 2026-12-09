@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import Conversations from './Conversations.vue'
+import { kindLabel, phoneOf, statusLabel } from './thread'
 
 type Session = { username: string; csrfToken: string }
 type AdminInfo = { whatsappJid: string | null; whatsappMode: string; webgunRegistrationMode: string; webgunRegistrationRestricted: boolean; webgunRechargeMode: string; webgunRechargeRestricted: boolean; webgunWithdrawalMode: string; webgunWithdrawalRestricted: boolean; agentEnabled: boolean; model: string }
 type RequestRow = { id: string; code: string; contactJid: string; kind: string; status: string; requestedAmount: number | null; approvedAmount: number | null; hasProof: number; summary: string | null }
-type MessageRow = { id: number; recipientJid: string; body: string; status: string; mediaMime: string | null }
-type ContactRow = { jid: string; name: string | null; webgunUser: string | null; lastMessageAt: string }
+type ContactRow = { jid: string; name: string | null; webgunUser: string | null; lastMessageAt: string; isAdmin: boolean }
 const session = ref<Session | null>(null)
 const admin = ref<AdminInfo | null>(null)
 const requests = ref<RequestRow[]>([])
-const messages = ref<MessageRow[]>([])
+const tick = ref(0)
 const contacts = ref<ContactRow[]>([])
 const transferInstructions = ref('')
 const username = ref(''), password = ref(''), phone = ref(''), sender = ref(''), messageText = ref('')
@@ -20,17 +21,17 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined
 async function refresh() {
   if (!session.value) return
   try {
-    const [meResponse, requestsResponse, messagesResponse, contactsResponse, settingsResponse] = await Promise.all([
-      fetch('/api/admin/me'), fetch('/api/admin/requests'), fetch('/api/admin/messages'), fetch('/api/admin/contacts'),
+    const [meResponse, requestsResponse, contactsResponse, settingsResponse] = await Promise.all([
+      fetch('/api/admin/me'), fetch('/api/admin/requests'), fetch('/api/admin/contacts'),
       fetch('/api/admin/settings/recharge')])
-    if (!meResponse.ok || !requestsResponse.ok || !messagesResponse.ok || !contactsResponse.ok || !settingsResponse.ok) throw new Error('No se pudo actualizar el panel')
+    if (!meResponse.ok || !requestsResponse.ok || !contactsResponse.ok || !settingsResponse.ok) throw new Error('No se pudo actualizar el panel')
     admin.value = await meResponse.json() as AdminInfo
     if (document.activeElement?.id !== 'admin-phone') phone.value = admin.value.whatsappJid ?? ''
     requests.value = (await requestsResponse.json() as { requests: RequestRow[] }).requests
-    messages.value = (await messagesResponse.json() as { messages: MessageRow[] }).messages
     contacts.value = (await contactsResponse.json() as { contacts: ContactRow[] }).contacts
     const settings = await settingsResponse.json() as { instructions: string }
     if (document.activeElement?.id !== 'transfer-instructions') transferInstructions.value = settings.instructions
+    tick.value++
   } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
 }
 onMounted(async () => {
@@ -96,10 +97,11 @@ async function retryMessage(id: number) {
 }
 async function logout() {
   busy.value = true
-  try { await post('/api/auth/logout', {}); session.value = null; admin.value = null; requests.value = []; messages.value = []; contacts.value = [] }
+  try { await post('/api/auth/logout', {}); session.value = null; admin.value = null; requests.value = []; contacts.value = [] }
   catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
   finally { busy.value = false }
 }
+function selectContact(jid: string) { if (admin.value?.whatsappMode === 'mock') sender.value = phoneOf(jid) }
 function money(value: number | null) { return value === null ? 'Por confirmar' : `$${value.toLocaleString('es-CL')}` }
 function operationStatus() {
   if (admin.value?.webgunWithdrawalMode === 'live') return admin.value.webgunWithdrawalRestricted ? 'Retiro Webgun limitado' : 'Retiro Webgun activo'
@@ -127,9 +129,8 @@ function operationDescription() {
       <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Mi WhatsApp de administrador</h3><p class="mt-1 text-sm text-slate-600">Número con código de país, sin + ni espacios. Agente: {{ admin?.agentEnabled ? admin.model : 'sin clave; interpretación básica local' }}.</p><form class="mt-4 flex flex-wrap gap-3" @submit.prevent="savePhone"><input id="admin-phone" v-model="phone" required placeholder="56912345678" class="min-w-60 flex-1 rounded-lg border border-slate-300 p-2" /><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Guardar número</button></form></section>
       <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Datos de transferencia para recargas</h3><p class="mt-1 text-sm text-slate-600">El bot enviará este texto al cliente antes de pedir el comprobante. Si está vacío, no abrirá nuevas solicitudes de recarga.</p><form class="mt-4 space-y-3" @submit.prevent="saveTransferInstructions"><textarea id="transfer-instructions" v-model="transferInstructions" maxlength="2000" rows="6" placeholder="Titular, RUT, banco, tipo y número de cuenta…" class="w-full rounded-lg border border-slate-300 p-3 text-sm"></textarea><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Guardar datos de transferencia</button></form></section>
       <section v-if="admin?.whatsappMode === 'mock'" class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Simular mensaje entrante</h3><p class="mt-1 text-sm text-slate-600">Usa un número de cliente. Para decidir, usa tu número de administrador y escribe «sí R…» o «rechazo R…: motivo».</p><form class="mt-4 grid gap-3 md:grid-cols-[220px_1fr_auto]" @submit.prevent="simulate"><input v-model="sender" required placeholder="Número remitente" class="rounded-lg border border-slate-300 p-2" /><input v-model="messageText" placeholder="Mensaje" class="rounded-lg border border-slate-300 p-2" /><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Enviar prueba</button><label class="text-sm text-slate-600 md:col-span-3">Comprobante opcional: <input type="file" accept="image/*,application/pdf" @change="file = ($event.target as HTMLInputElement).files?.[0] ?? null" /></label></form></section>
-      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Solicitudes</h3><p v-if="!requests.length" class="mt-4 text-sm text-slate-500">Aún no hay solicitudes.</p><div v-else class="mt-4 overflow-x-auto"><table class="w-full min-w-[750px] text-left text-sm"><thead><tr class="border-b text-slate-500"><th class="py-2">Código</th><th>Tipo</th><th>Cliente</th><th>Monto</th><th>Estado</th><th>Comprobante</th><th>Destino</th></tr></thead><tbody><tr v-for="item in requests" :key="item.id" class="border-b border-slate-100"><td class="py-3 font-mono font-semibold">{{ item.code }}</td><td>{{ item.kind }}</td><td>{{ item.contactJid }}</td><td>{{ money(item.approvedAmount ?? item.requestedAmount) }}</td><td>{{ item.status }}</td><td>{{ item.hasProof ? 'Sí' : '—' }}</td><td><details v-if="item.kind === 'withdrawal' && item.summary"><summary class="cursor-pointer">Ver datos</summary><p class="mt-2 max-w-xs whitespace-pre-wrap break-words">{{ item.summary }}</p></details><span v-else>—</span></td></tr></tbody></table></div></section>
-      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Contactos de WhatsApp</h3><p v-if="!contacts.length" class="mt-3 text-sm text-slate-500">Aún no hay contactos.</p><div v-else class="mt-3 flex flex-wrap gap-2"><span v-for="item in contacts" :key="item.jid" class="rounded-full bg-slate-100 px-3 py-1 text-sm">{{ item.name || item.jid }}{{ item.webgunUser ? ` · Webgun ${item.webgunUser}` : ' · sin cuenta Webgun vinculada' }}</span></div></section>
-      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">{{ admin?.whatsappMode === 'mock' ? 'Mensajes simulados' : 'Mensajes salientes' }}</h3><div class="mt-4 max-h-96 space-y-3 overflow-y-auto"><p v-if="!messages.length" class="text-sm text-slate-500">Aún no hay mensajes.</p><article v-for="item in messages" :key="item.id" class="rounded-lg bg-slate-50 p-3 text-sm"><p class="font-semibold">Para {{ item.recipientJid }} · {{ item.status }}{{ item.mediaMime ? ' · archivo adjunto' : '' }}</p><p class="mt-1 whitespace-pre-wrap text-slate-600">{{ item.body }}</p><button v-if="item.status === 'failed'" :disabled="busy" class="mt-2 rounded border border-slate-300 bg-white px-3 py-1 text-xs disabled:opacity-50" @click="retryMessage(item.id)">Reintentar envío</button></article></div></section>
+      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Solicitudes</h3><p v-if="!requests.length" class="mt-4 text-sm text-slate-500">Aún no hay solicitudes.</p><div v-else class="mt-4 overflow-x-auto"><table class="w-full min-w-[750px] text-left text-sm"><thead><tr class="border-b text-slate-500"><th class="py-2">Código</th><th>Tipo</th><th>Cliente</th><th>Monto</th><th>Estado</th><th>Comprobante</th><th>Destino</th></tr></thead><tbody><tr v-for="item in requests" :key="item.id" class="border-b border-slate-100"><td class="py-3 font-mono font-semibold">{{ item.code }}</td><td>{{ kindLabel(item.kind) }}</td><td>{{ phoneOf(item.contactJid) }}</td><td>{{ money(item.approvedAmount ?? item.requestedAmount) }}</td><td>{{ statusLabel(item.status) }}</td><td>{{ item.hasProof ? 'Sí' : '—' }}</td><td><details v-if="item.kind === 'withdrawal' && item.summary"><summary class="cursor-pointer">Ver datos</summary><p class="mt-2 max-w-xs whitespace-pre-wrap break-words">{{ item.summary }}</p></details><span v-else>—</span></td></tr></tbody></table></div></section>
+      <Conversations :contacts="contacts" :requests="requests" :tick="tick" :admin-jid="admin?.whatsappJid ?? null" :busy="busy" @select="selectContact" @retry="retryMessage" />
     </div>
   </main>
 </template>

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import { and, desc, eq, gt, inArray } from 'drizzle-orm'
-import { admins, adminSessions, auditEvents, contacts, outgoingMessages, requests, transferSettings, webgunAccounts } from '../db/schema.js'
+import { admins, adminSessions, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts } from '../db/schema.js'
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
 import { FlowService } from '../flow/service.js'
 import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
@@ -173,10 +173,30 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
   app.get('/api/admin/contacts', async (request, reply) => {
     if (!await adminAccess(request, reply)) return
     const rows = await db.select({ jid: contacts.jid, name: contacts.name, createdAt: contacts.createdAt,
-      lastMessageAt: contacts.lastMessageAt, webgunUser: webgunAccounts.webgunUser })
+      lastMessageAt: contacts.lastMessageAt, webgunUser: webgunAccounts.webgunUser, adminId: admins.id })
       .from(contacts).leftJoin(webgunAccounts, eq(webgunAccounts.contactJid, contacts.jid))
-      .orderBy(desc(contacts.lastMessageAt)).limit(100)
-    return { contacts: rows }
+      .leftJoin(admins, eq(admins.whatsappJid, contacts.jid))
+      .orderBy(desc(contacts.lastMessageAt)).limit(200)
+    return { contacts: rows.map(({ adminId, ...row }) => ({ ...row, isAdmin: !!adminId })) }
+  })
+
+  // Historial de un número: mensajes recibidos y enviados, más sus solicitudes.
+  app.get<{ Params: { jid: string } }>('/api/admin/conversations/:jid', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const jid = request.params.jid
+    if (!/^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(jid)) return reply.code(400).send({ error: 'Contacto inválido' })
+    const [incoming, outgoing, contactRequests] = await Promise.all([
+      db.select({ id: incomingMessages.id, text: incomingMessages.text, mediaMime: incomingMessages.mediaMime,
+        status: incomingMessages.status, createdAt: incomingMessages.createdAt })
+        .from(incomingMessages).where(eq(incomingMessages.senderJid, jid)).orderBy(desc(incomingMessages.id)).limit(200),
+      db.select({ id: outgoingMessages.id, body: outgoingMessages.body, status: outgoingMessages.status,
+        mediaMime: outgoingMessages.mediaMime, createdAt: outgoingMessages.createdAt, sentAt: outgoingMessages.sentAt })
+        .from(outgoingMessages).where(eq(outgoingMessages.recipientJid, jid)).orderBy(desc(outgoingMessages.id)).limit(200),
+      db.select({ id: requests.id, code: requests.code, kind: requests.kind, status: requests.status,
+        requestedAmount: requests.requestedAmount, approvedAmount: requests.approvedAmount, createdAt: requests.createdAt })
+        .from(requests).where(eq(requests.contactJid, jid)).orderBy(desc(requests.createdAt)).limit(50),
+    ])
+    return { incoming, outgoing, requests: contactRequests }
   })
 
   app.get('/api/admin/settings/recharge', async (request, reply) => {
