@@ -29,7 +29,7 @@ export class WebgunWorker {
         .where(and(eq(requests.id, requestId), eq(requests.status, 'processing')))
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-review:${requestId}`,
         requestId, recipientJid: request.contactJid,
-        body: `${request.kind === 'withdrawal' ? 'El descuento del retiro' : request.kind === 'recharge' ? 'La recarga' : 'La creación de tu cuenta'} para ${request.code} necesita una revisión adicional. Te avisaremos cuando confirmemos el resultado.` })
+        body: `${request.kind === 'withdrawal' ? 'Tu retiro' : request.kind === 'recharge' ? 'Tu recarga' : 'La creación de tu cuenta'} necesita una revisión adicional. Te aviso apenas esté confirmado.` })
       const [admin] = request.assignedAdminId
         ? await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(eq(admins.id, request.assignedAdminId)).limit(1)
         : await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(isNotNull(admins.whatsappJid)).limit(1)
@@ -101,7 +101,7 @@ export class WebgunWorker {
   }
 
   private async complete(request: Request, result: RegistrationResult): Promise<void> {
-    const message = `¡Bienvenido a Entretenimiento El Refugio! 🎉 Tu cuenta ${request.code} ya está lista. Y hay una sorpresa para empezar: tienes $${result.amount.toLocaleString('es-CL')} de saldo de bienvenida.\nUsuario: ${result.user}\nContraseña: ${result.password}\nAcceso directo: ${result.accessUrl}\nGuarda estos datos: son tus credenciales para volver a entrar.`
+    const message = `¡Bienvenido a Entretenimiento El Refugio! 🎉 Tu cuenta está lista y tienes $${result.amount.toLocaleString('es-CL')} de bienvenida.\nUsuario: ${result.user}\nContraseña: ${result.password}\nAcceso directo: ${result.accessUrl}\nGuarda estos datos: son tus credenciales para volver a entrar.`
     await this.db.transaction(async tx => {
       const jobUpdated = await tx.update(webgunJobs).set({ status: 'done', leaseUntil: null, errorCode: null,
         updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, request.id), eq(webgunJobs.status, 'submitting')))
@@ -134,7 +134,7 @@ export class WebgunWorker {
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante la recarga')
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-recharged:${request.id}`, requestId: request.id,
         recipientJid: request.contactJid,
-        body: `¡Listo! ✨ Tu recarga ${request.code} de $${result.amount.toLocaleString('es-CL')} ya está en tu cuenta de Entretenimiento El Refugio (usuario ${result.user}).` })
+        body: `✅ ¡Listo! Cargamos $${result.amount.toLocaleString('es-CL')} en tu cuenta ${result.user}.` })
       if (request.assignedAdminId) {
         const [admin] = await tx.select({ jid: admins.whatsappJid }).from(admins)
           .where(eq(admins.id, request.assignedAdminId)).limit(1)
@@ -156,7 +156,7 @@ export class WebgunWorker {
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante el retiro')
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-withdrawn:${request.id}`, requestId: request.id,
         recipientJid: request.contactJid,
-        body: `Ya descontamos $${result.amount.toLocaleString('es-CL')} de tu cuenta para el retiro ${request.code}. La transferencia a la cuenta que confirmaste sigue pendiente; te avisaré cuando quede lista.` })
+        body: `Descontamos $${result.amount.toLocaleString('es-CL')} de tu cuenta. Te aviso cuando la transferencia esté hecha.` })
     })
   }
 
@@ -171,7 +171,7 @@ export class WebgunWorker {
       await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, request.id))
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:withdrawal-insufficient:${request.id}`,
         requestId: request.id, recipientJid: request.contactJid,
-        body: `No pude continuar con el retiro ${request.code} por $${request.approvedAmount?.toLocaleString('es-CL')}: el saldo disponible en tu cuenta es insuficiente. No se descontó dinero.` })
+        body: `No pude hacer el retiro de $${request.approvedAmount?.toLocaleString('es-CL')}: tu saldo no alcanza. No se descontó nada.` })
     })
   }
 

@@ -63,9 +63,15 @@ function withdrawalAmount(text: string): number | null {
   return small.length === 1 ? Number(small[0][1]) : null
 }
 
+// «cancelar recarga» (el código es opcional; si viene, debe ser el de la recarga activa).
+function cancelsRecharge(text: string, code: string): boolean {
+  const match = text.trim().match(/^(?:mejor\s+)?(?:cancela|cancelar|cancelo|anula|anular)\s+(?:la\s+|mi\s+)?recarga(?:\s+(R[0-9A-F]{8}))?[.!\s]*$/i)
+  return !!match && (!match[1] || match[1].toUpperCase() === code)
+}
+
 function cancelHint(request: Request): string {
-  if (request.kind === 'recharge') return ` (si quieres cerrarla, responde «cancelar recarga ${request.code}»)`
-  if (request.kind === 'withdrawal' && ['collecting', 'awaiting_client_confirmation'].includes(request.status)) return ` (si quieres cerrarla, responde «cancelar ${request.code}»)`
+  if (request.kind === 'recharge') return ' (para anularla, responde «cancelar recarga»)'
+  if (request.kind === 'withdrawal' && ['collecting', 'awaiting_client_confirmation'].includes(request.status)) return ' (para anularlo, responde «cancelar»)'
   return ''
 }
 // Respuesta de estado concreta: qué falta y qué opciones reales tiene el cliente.
@@ -73,17 +79,17 @@ function pendingStatusMessage(request: Request): string {
   const amount = request.requestedAmount !== null ? ` por ${money(request.requestedAmount)}` : ''
   if (request.kind === 'recharge' && request.status === 'collecting') {
     const missing = [request.requestedAmount === null ? 'el monto en pesos' : '', request.hasProof ? '' : 'el comprobante de transferencia'].filter(Boolean).join(' y ')
-    return `Tu recarga ${request.code}${amount} sigue abierta${missing ? `; falta ${missing}` : ''}. Si ya no quieres seguir, responde «cancelar recarga ${request.code}».`
+    return `Tu recarga${amount} sigue abierta${missing ? `; falta ${missing}` : ''}. Para anularla, responde «cancelar recarga».`
   }
   if (request.kind === 'recharge' && request.status === 'awaiting_approval') {
-    return `Tu recarga ${request.code}${amount} ya tiene comprobante y está en revisión del administrador. Te avisaré cuando cambie su estado. Si te equivocaste de monto, dime el correcto.`
+    return `Tu recarga${amount} está en revisión. Te aviso cuando esté lista.`
   }
   if (request.kind === 'withdrawal' && request.status === 'collecting') {
-    return `Tu retiro ${request.code}${amount} está esperando la cuenta de destino: banco, tipo y número de cuenta en un solo mensaje. Si ya no quieres retirar, escribe «cancelar ${request.code}».`
+    return `Tu retiro${amount} espera la cuenta de destino: banco, tipo y número en un solo mensaje. Para anularlo, escribe «cancelar».`
   }
-  if (request.kind === 'registration') return `Tu solicitud de cuenta ${request.code} está en revisión. Te escribiré apenas esté lista.`
+  if (request.kind === 'registration') return 'Tu cuenta está en revisión. Te escribo apenas esté lista.'
   const stage = request.status === 'collecting' ? 'esperando información' : request.status === 'processing' ? 'en proceso' : 'pendiente de revisión'
-  return `Tu solicitud ${request.code} sigue ${stage}.`
+  return `Tu ${label(request.kind)} sigue ${stage}.`
 }
 
 export class FlowService {
@@ -293,9 +299,9 @@ export class FlowService {
       recorded = !!existing
     }
     if (recorded) await this.queue(`client:proof-correction:${message.id}`, message.senderJid,
-      `Gracias por avisarme. Guardé la nueva imagen junto al comprobante anterior de la recarga ${request.code} y avisé al administrador para que revise ambos. La recarga sigue pendiente de revisión.`)
+      'Recibí la nueva imagen y se la pasé al administrador junto a la anterior. Tu recarga sigue en revisión.')
     else await this.queue(`client:proof-correction-retry:${message.id}`, message.senderJid,
-      `La recarga ${request.code} cambió mientras recibía la imagen. Escríbeme para revisar su estado; no afirmaré que el comprobante se actualizó.`)
+      'Tu recarga cambió mientras recibía la imagen. Escríbeme de nuevo para revisar su estado.')
   }
 
   private async cancelWithdrawal(withdrawal: Pick<Request, 'id' | 'code'>, jid: string): Promise<boolean> {
@@ -307,7 +313,7 @@ export class FlowService {
       return true
     })
     if (cancelled) await this.queue(`client:withdrawal-cancelled:${withdrawal.id}`, jid,
-      `Cancelé el retiro ${withdrawal.code} y liberé la solicitud. No se descontó saldo de tu cuenta.`)
+      'Cancelé el retiro. No se descontó saldo.')
     return cancelled
   }
 
@@ -343,7 +349,7 @@ export class FlowService {
           return
         }
         if (await this.storeRechargeProof(active, safeMedia)) await this.queue(`client:proof-untrusted-caption:${message.id}`,
-          message.senderJid, `Guardé la imagen para la recarga ${active.code}. No usé el texto adjunto; dime el monto transferido en un mensaje aparte.`)
+          message.senderJid, 'Guardé la imagen para tu recarga. No usé el texto adjunto; si quieres, dime el monto en un mensaje aparte.')
         return
       }
       await this.queue(`client:untrusted:${message.id}`, message.senderJid,
@@ -352,11 +358,11 @@ export class FlowService {
     }
     if (defersRegistration(incomingText)) {
       await this.queue(`client:registration-deferred:${message.id}`, message.senderJid,
-        `Entendido, no iniciaré tu registro. Cuando quieras crear tu cuenta, escríbeme «quiero jugar».${active ? ` Tu solicitud ${active.code} sigue pendiente${cancelHint(active)}.` : ''}`)
+        `Entendido, no iniciaré tu registro. Cuando quieras crear tu cuenta, escríbeme «quiero jugar».${active ? ` Tu ${label(active.kind)} sigue pendiente${cancelHint(active)}.` : ''}`)
       return
     }
     const unsafe = unsafeClientOperation(incomingText)
-    if (unsafe && !(active?.kind === 'recharge' && /^cancelar\s+recarga\s+R[0-9A-F]{8}$/i.test(incomingText))) {
+    if (unsafe && !(active?.kind === 'recharge' && cancelsRecharge(incomingText, active.code))) {
       if (active?.kind === 'withdrawal' && ['collecting', 'awaiting_client_confirmation'].includes(active.status) && unsafe === 'negated' &&
           /\b(?:retir\w*|cobr\w*|sacar|girar)\b/i.test(incomingText)) {
         await this.cancelWithdrawal(active, message.senderJid)
@@ -364,11 +370,11 @@ export class FlowService {
       }
       if (active?.kind === 'recharge' && /^\s*(?:mejor\s+)?(?:cancela|cancelar)\s+(?:la\s+)?recarga\b/i.test(incomingText)) {
         await this.queue(`client:recharge-cancel-clarify:${message.id}`, message.senderJid,
-          `Para cancelar la recarga ${active.code}, responde «cancelar recarga ${active.code}». El comprobante, si existe, quedará guardado para revisión.`)
+          'Para anular tu recarga, responde solo «cancelar recarga».')
         return
       }
       const amount = amountsIn(incomingText)
-      const pendingNote = active ? ` Tu solicitud ${active.code} sigue pendiente${cancelHint(active)}.` : ''
+      const pendingNote = active ? ` Tu ${label(active.kind)} sigue pendiente${cancelHint(active)}.` : ''
       const reply = unsafe === 'indecisive'
         ? `¿Quieres recargar o retirar${amount.length === 1 ? ` ${money(amount[0])}` : ''}? No inicié ninguna operación nueva.${pendingNote}`
         : unsafe === 'negated' ? `Entendido. No iniciaré esa operación.${pendingNote}`
@@ -397,10 +403,10 @@ export class FlowService {
     if (active?.status === 'collecting' && active.kind === 'recharge' && !message.mediaData) {
       if (asksToCashCheque(incomingText)) {
         await this.queue(`client:cheque:${message.id}`, message.senderJid,
-          `¿Con «cobrar un cheque» te refieres a retirar fondos de tu cuenta? La recarga ${active.code} sigue pendiente. Si quieres un retiro, escribe «quiero retirar».`)
+          `¿Con «cobrar un cheque» te refieres a retirar fondos de tu cuenta? Tu recarga sigue pendiente. Si quieres un retiro, escribe «quiero retirar».`)
         return
       }
-      if (/^cancelar\s+recarga\s+/i.test(incomingText) && incomingText.toUpperCase().endsWith(active.code)) {
+      if (cancelsRecharge(incomingText, active.code)) {
         const cached = !active.hasProof ? await this.cachedProof(message.senderJid) : undefined
         if (cached) {
           const saved = await this.storeRechargeProof(active, { ...message, mediaData: cached.mediaData, mediaMime: cached.mediaMime })
@@ -411,25 +417,25 @@ export class FlowService {
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
         if (cancelled[0].affectedRows === 1) await this.queue(`client:recharge-cancelled:${active.id}`, message.senderJid,
-          `Cerré la recarga ${active.code}. No se cargó saldo. Si ya transferiste dinero, contacta al administrador con tu comprobante.`)
+          'Cancelé tu recarga. No se cargó saldo.')
         return
       }
       if (clearWithdrawalRequest(incomingText)) {
         const cached = await this.cachedProof(message.senderJid)
         if (active.hasProof || cached) {
           await this.queue(`client:recharge-switch-confirm:${message.id}`, message.senderJid,
-            `La recarga ${active.code} tiene un comprobante guardado. Para cerrarla y comenzar un retiro, responde «cancelar recarga ${active.code}». Conservaremos el comprobante para revisión.`)
+            'Tu recarga ya tiene comprobante. Para anularla y pedir un retiro, responde «cancelar recarga».')
           return
         }
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting'), eq(requests.hasProof, 0)))
         if (cancelled[0].affectedRows !== 1) {
           await this.queue(`client:recharge-switch-retry:${message.id}`, message.senderJid,
-            `La recarga ${active.code} cambió mientras procesaba tu mensaje. Escríbeme «quiero retirar» otra vez para revisar su estado.`)
+            'Tu recarga cambió mientras procesaba tu mensaje. Escríbeme «quiero retirar» otra vez.')
           return
         }
         await this.queue(`client:recharge-switch:${active.id}`, message.senderJid,
-          `Cerré la recarga incompleta ${active.code}; no tenía comprobante y no se cargó saldo. Si ya transferiste dinero, contacta al administrador con el comprobante. Ahora revisaré tu retiro.`)
+          'Cerré la recarga incompleta (no tenía comprobante). Ahora reviso tu retiro.')
         active = await this.pendingFor(message.senderJid)
       }
     }
@@ -451,7 +457,7 @@ export class FlowService {
       }
       if (!message.mediaData && /^\s*(?:tengo|mi saldo es|ahora tengo)\b/i.test(incomingText) && amountsIn(incomingText).length) {
         await this.queue(`client:recharge-balance-ambiguous:${message.id}`, message.senderJid,
-          `¿Ese monto es tu saldo o lo que transferiste para la recarga ${active.code}? Si es una recarga, escribe «transferí 12.000» con el monto correcto; si cambió tu saldo, puedo verificarlo al iniciar un retiro.`)
+          '¿Ese monto es tu saldo o lo que transferiste? Si es la recarga, escribe «transferí 12.000»; si cambió tu saldo, lo verifico al pedir un retiro.')
         return
       }
       const stated = latestRechargeAmount(message.text ?? '')
@@ -473,12 +479,12 @@ export class FlowService {
       }
       if (!validAmount(amount) && !hasProof) {
         await this.queue(`client:recharge-amount:${message.id}`, message.senderJid,
-          `Para seguir con la recarga ${active.code}, envíame una foto o archivo del comprobante. Si quieres, indica también el monto, por ejemplo «14 mil».`)
+          'Para seguir con tu recarga, envíame la foto del comprobante. Si quieres, indica también el monto.')
         return
       }
       if (!hasProof) {
         await this.queue(`client:proof:${message.id}`, message.senderJid,
-          `Perfecto, anoté ${money(amount)} para la recarga ${active.code}. Ahora envíame una foto o archivo del comprobante de transferencia.`)
+          `Anoté ${money(amount)}. Ahora envíame la foto del comprobante.`)
         return
       }
       const ready = await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
@@ -489,13 +495,13 @@ export class FlowService {
           ? `MONTO ACLARADO · ${active.code}\nEl cliente indica ${money(amount)}. Responde a ESTE aviso con «sí» o «sí MONTO» para aprobar, o «rechazo: motivo».`
           : `RECARGA SIN MONTO · ${active.code}\nEl cliente no indicó monto. Responde a ESTE aviso con «sí MONTO» (por ejemplo «sí 15000») o «rechazo: motivo».`, active.id)
       await this.queue(`client:proof-ok:${active.id}:${message.id}`, message.senderJid,
-        `Gracias, recibí el comprobante de la recarga ${active.code}${validAmount(amount) ? ` por ${money(amount)}` : ''}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en tu cuenta.' : ' Esta fase es una simulación.'}`)
+        `Recibí tu comprobante${validAmount(amount) ? ` por ${money(amount)}` : ''}. Te aviso cuando esté cargado.${this.rechargeIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
       return
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
       if (message.mediaData) {
         await this.queue(`client:withdrawal-photo:${message.id}`, message.senderJid,
-          `Recibí una imagen, pero para el retiro ${active.code} necesito banco, tipo y número de cuenta por texto. Si era un comprobante de recarga, dime «quiero recargar» después de cerrar este retiro.`)
+          'Para el retiro necesito banco, tipo y número de cuenta por texto. Si era un comprobante de recarga, primero escribe «cancelar» y luego «quiero recargar».')
         return
       }
       const details = (message.text ?? '').trim()
@@ -505,13 +511,13 @@ export class FlowService {
       }
       if (!validWithdrawalDestination(details)) {
         await this.queue(`client:destination:${message.id}`, message.senderJid,
-          `Para el retiro ${active.code}, envía banco, tipo de cuenta y número de cuenta en un solo mensaje. Si ya no quieres retirar, escribe «no quiero retirar».`)
+          'Envíame banco, tipo y número de cuenta en un solo mensaje. Para anular el retiro, escribe «cancelar».')
         return
       }
       await this.db.update(requests).set({ status: 'awaiting_client_confirmation', summary: details.slice(0, 1000),
         updatedAt: new Date() }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       await this.queue(`client:withdrawal-confirm:${active.id}`, message.senderJid,
-        `Antes de seguir, confirma tu retiro ${active.code} por ${money(active.requestedAmount)} y la cuenta donde quieres recibirlo:\n${details.slice(0, 1000)}\nSi todo está correcto, responde «sí ${active.code}». Si hay un error, responde «cancelar ${active.code}» y podrás solicitar uno nuevo. Revisa bien los datos: la cuenta de destino es tu responsabilidad. Tras confirmar, verificaremos el saldo y haremos el descuento; la transferencia quedará pendiente del administrador.`)
+        `Confirma tu retiro de ${money(active.requestedAmount)} a esta cuenta:\n${details.slice(0, 1000)}\nResponde «sí» para confirmar o «cancelar» para anularlo. Revisa bien los datos.`)
       return
     }
     if (active?.status === 'awaiting_client_confirmation' && active.kind === 'withdrawal') {
@@ -523,19 +529,19 @@ export class FlowService {
           if (updated[0].affectedRows === 1) await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, active.id))
         })
         await this.queue(`client:withdrawal-cancelled:${active.id}`, message.senderJid,
-          `Listo, cancelé el retiro ${active.code}. No se descontó saldo de tu cuenta.`)
+          'Listo, cancelé el retiro. No se descontó saldo.')
         return
       }
       if (decision !== 'confirm') {
         await this.queue(`client:withdrawal-clarify:${message.id}`, message.senderJid,
-          `Para el retiro ${active.code}, responde «sí ${active.code}» si confirmas monto y cuenta, o «cancelar ${active.code}».`)
+          'Responde «sí» para confirmar el retiro o «cancelar» para anularlo.')
         return
       }
       const updated = await this.db.update(requests).set({ status: 'approved', approvedAmount: active.requestedAmount,
         clientConfirmedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_client_confirmation')))
       if (updated[0].affectedRows === 1) await this.queue(`client:withdrawal-accepted:${active.id}`, message.senderJid,
-        `Confirmaste el retiro ${active.code} por ${money(active.requestedAmount)}. Verificaremos el saldo antes de descontarlo.`, active.id)
+        'Confirmado. Te aviso cuando se descuente.', active.id)
       return
     }
     if (active?.status === 'needs_review' && active.kind === 'withdrawal') {
@@ -543,13 +549,13 @@ export class FlowService {
         .where(eq(webgunJobs.requestId, active.id)).limit(1)
       if (job?.status !== 'done') {
         await this.queue(`client:withdrawal-unverified:${message.id}`, message.senderJid,
-          `El resultado del descuento ${active.code} aún se está verificando manualmente. No se hará otro descuento ni una transferencia hasta aclararlo.`)
+          'Tu retiro se está revisando manualmente. No se hará otro descuento.')
         return
       }
       const correction = (message.text ?? '').match(/^datos\s*:\s*(.{8,1000})$/is)?.[1]?.trim()
       if (!correction) {
         await this.queue(`client:withdrawal-review:${message.id}`, message.senderJid,
-          `El retiro ${active.code} sigue en revisión. Si debes corregir la cuenta de destino, responde «datos: banco, tipo y número de cuenta». No se hará otro descuento.`)
+          'Tu retiro sigue en revisión. Si debes corregir la cuenta, responde «datos: banco, tipo y número». No se hará otro descuento.')
         return
       }
       await this.db.update(requests).set({ summary: correction, updatedAt: new Date() })
@@ -557,7 +563,7 @@ export class FlowService {
       if (active.assignedAdminId) await this.queue(`admin:withdrawal-correction:${message.id}`, await this.adminJid(active.assignedAdminId),
         `${active.code}: el cliente informó nuevos datos de destino después del descuento WebGun. Verifica antes de transferir:\n${correction}`, active.id)
       await this.queue(`client:withdrawal-correction:${message.id}`, message.senderJid,
-        `Recibí los nuevos datos para ${active.code}. El administrador los revisará; no se hará otro descuento.`)
+        'Recibí los nuevos datos. El administrador los revisará.')
       return
     }
 
@@ -566,22 +572,22 @@ export class FlowService {
         await this.recordAdditionalProof(active, message)
         return
       }
-      if (/^cancelar\s+recarga\s+/i.test(incomingText) && incomingText.toUpperCase().endsWith(active.code)) {
+      if (cancelsRecharge(incomingText, active.code)) {
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', nextReminderAt: null, updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
         if (cancelled[0].affectedRows === 1) {
           if (active.assignedAdminId) await this.queue(`admin:recharge-cancelled:${active.id}`, await this.adminJid(active.assignedAdminId),
             `La recarga ${active.code} fue cancelada por el cliente. No la apruebes ni cargues saldo; conserva el comprobante para revisión.`, active.id)
           await this.queue(`client:recharge-cancelled:${active.id}`, message.senderJid,
-            `Cerré la recarga ${active.code}. El comprobante queda guardado para revisión y no se cargó saldo. Si ya transferiste dinero, contacta al administrador.`)
+            'Cancelé tu recarga. No se cargó saldo.')
         }
         return
       }
       if (clearWithdrawalRequest(incomingText)) {
         await this.queue(`client:recharge-under-review:${message.id}`, message.senderJid,
           await this.agent.blockedReply({ reason: 'recharge_review', requestCode: active.code,
-            stage: active.status, nextAction: `Tu recarga ${active.code} con comprobante está en revisión. Ese monto aún no está disponible para retirar. Puedes esperar el resultado o responder «cancelar recarga ${active.code}» para detenerla.` },
-          `Tu recarga ${active.code} con comprobante está en revisión. Ese saldo aún no está disponible para retirar. Si quieres detener la recarga, responde «cancelar recarga ${active.code}»; si prefieres esperar, te avisaré del resultado.`))
+            stage: active.status, nextAction: 'Tu recarga está en revisión; ese monto aún no está disponible para retirar. Puedes esperar o responder «cancelar recarga».' },
+          'Tu recarga está en revisión; ese monto aún no está disponible para retirar. Puedes esperar o responder «cancelar recarga».'))
         return
       }
       const corrected = latestRechargeAmount(message.text ?? '')
@@ -594,7 +600,7 @@ export class FlowService {
             await this.adminJid(active.assignedAdminId),
             `MONTO POR ACLARAR · ${active.code}\nEl cliente mencionó varios montos. La recarga quedó pausada; no apruebes el aviso anterior. Te enviaré el monto aclarado.`, active.id)
           await this.queue(`client:recharge-ambiguous:${message.id}`, message.senderJid,
-            `Mencionaste más de un monto para ${active.code}. Dime solo el monto correcto en pesos; ya guardé tu comprobante.`)
+            'Mencionaste más de un monto. Dime solo el correcto; ya tengo tu comprobante.')
         }
         return
       }
@@ -607,7 +613,7 @@ export class FlowService {
             await this.adminJid(active.assignedAdminId),
             `MONTO CORREGIDO · ${active.code}\nEl cliente actualizó su recarga a ${money(corrected)}. El aviso anterior quedó desactualizado. Revisa el comprobante y responde a ESTE mensaje para aprobar o rechazar.`, active.id)
           await this.queue(`client:recharge-updated:${message.id}`, message.senderJid,
-            `Anoté la corrección: tu recarga ${active.code} ahora es por ${money(corrected)}. Avisaré al administrador para que revise ese monto.`, active.id)
+            `Anoté el cambio: tu recarga ahora es por ${money(corrected)}.`, active.id)
         }
         return
       }
@@ -833,11 +839,11 @@ export class FlowService {
         const [pending] = lock ? await this.db.select({ code: requests.code }).from(requests)
           .where(eq(requests.id, lock.requestId)).limit(1) : []
         await this.queue(`client:withdrawal-locked:${message.id}`, message.senderJid,
-          `Ya tienes un retiro pendiente${pending ? ` (${pending.code})` : ''}. Debe terminar antes de solicitar otro.`)
+          'Ya tienes un retiro en curso. Debe terminar antes de pedir otro.')
         return
       }
       await this.queue(`client:new:${id}`, message.senderJid,
-        `Recibí tu solicitud de retiro ${requestCode} por ${money(amount)} para el usuario ${linked.user}. Envíame los datos completos de la cuenta bancaria donde quieres recibir la transferencia. Después te pediré que confirmes monto y destino antes de verificar el saldo.`)
+        `Retiro de ${money(amount)} para ${linked.user}. Envíame en un solo mensaje el banco, tipo y número de la cuenta donde quieres recibirlo.`)
       return
     }
     const amount = intent.kind === 'registration' ? 5000
@@ -851,7 +857,7 @@ export class FlowService {
       nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
     if (intent.kind === 'registration') {
       await this.queue(`client:new:${id}`, message.senderJid,
-        `¡Qué bueno que quieras empezar! ✨ Ya envié tu solicitud de cuenta ${requestCode}. Te escribiré apenas esté lista.${this.registrationIsLive(message.senderJid) ? '' : ' Por ahora estamos haciendo una simulación; todavía no se creará la cuenta.'}`)
+        `¡Listo! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
     } else if (intent.kind === 'recharge') {
       const instructions = await this.transferInstructions()
       const proofMessage = message.mediaData ? message : proof ? { ...message, mediaData: proof.mediaData, mediaMime: proof.mediaMime } : null
@@ -866,10 +872,10 @@ export class FlowService {
       }
       await this.queue(`client:new:${id}`, message.senderJid,
         proofReceived
-          ? `Recibí tu comprobante para la recarga ${requestCode}${validAmount(amount) ? ` por ${money(amount)}` : ''}. El administrador la revisará y te avisaré cuando esté cargada.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`
-          : `Recarga ${requestCode}. Datos para transferir:\n${instructions}\n${validAmount(amount) ? `Monto informado: ${money(amount)}.` : 'Indícame el monto en pesos; por ejemplo «14 mil» o «14.000».'} Envíame una foto o archivo del comprobante; el administrador revisará la operación.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`)
+          ? `Recibí tu comprobante${validAmount(amount) ? ` por ${money(amount)}` : ''}. Te aviso cuando esté cargado.${this.rechargeIsLive(message.senderJid) ? '' : ' (Simulación)'}`
+          : `Para recargar, transfiere a:\n${instructions}\n${validAmount(amount) ? `Monto: ${money(amount)}. ` : ''}Luego envíame la foto del comprobante.${this.rechargeIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
     } else {
-      await this.queue(`client:new:${id}`, message.senderJid, `Para el retiro ${requestCode} por ${money(amount)}, escribe tus datos de cuenta de destino en un solo mensaje. Esta fase es una simulación.`)
+      await this.queue(`client:new:${id}`, message.senderJid, `Retiro de ${money(amount)}: envíame los datos de la cuenta de destino en un solo mensaje. (Simulación)`)
     }
   }
 
@@ -896,7 +902,7 @@ export class FlowService {
           return true
         })
         if (resolved) await this.queue(`client:withdrawal-manually-confirmed:${target.id}`, target.contactJid,
-          `El descuento del retiro ${target.code} fue confirmado tras revisión. La transferencia bancaria sigue pendiente del administrador.`, target.id)
+          'Se confirmó el descuento de tu retiro. La transferencia sigue pendiente.', target.id)
         await this.queue(`admin:withdrawal-manually-confirmed:${message.id}`, message.senderJid,
           resolved ? `${target.code}: descuento conciliado; ahora corresponde realizar la transferencia.` : `${target.code}: ya fue resuelta.`)
         return
@@ -914,7 +920,7 @@ export class FlowService {
           return true
         })
         if (resolved) await this.queue(`client:withdrawal-no-debit:${target.id}`, target.contactJid,
-          `Tras revisar tu cuenta, confirmamos que el retiro ${target.code} no descontó saldo. Puedes solicitar uno nuevo si lo deseas.`, target.id)
+          'Revisamos tu cuenta: el retiro no descontó saldo. Puedes pedir uno nuevo.', target.id)
         await this.queue(`admin:withdrawal-no-debit:${message.id}`, message.senderJid,
           resolved ? `${target.code}: sin descuento confirmado; solicitud cerrada.` : `${target.code}: ya fue resuelta.`)
         return
@@ -936,7 +942,7 @@ export class FlowService {
         .where(and(eq(requests.id, target.id), inArray(requests.status, ['awaiting_payout', 'needs_review']), eq(requests.assignedAdminId, adminId)))
       if (updated[0].affectedRows === 1) {
         await this.queue(`client:payout-problem:${message.id}`, target.contactJid,
-          `El retiro ${target.code} está en revisión por un problema al transferir: ${reason}. El saldo ya fue descontado de tu cuenta y no se descontará otra vez. Si debes corregir la cuenta, responde «datos: banco, tipo y número de cuenta».`, target.id)
+          `Tu retiro está en revisión por un problema al transferir: ${reason}. No se descontará otra vez. Para corregir la cuenta, responde «datos: banco, tipo y número».`, target.id)
         await this.queue(`admin:payout-problem:${message.id}`, message.senderJid,
           `${target.code}: quedó en revisión. No se devolverá saldo automáticamente ni se hará otro descuento.`, target.id)
       }
@@ -964,10 +970,10 @@ export class FlowService {
       await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.payout_confirmed' })
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:payout-complete:${target.id}`,
         requestId: target.id, recipientJid: target.contactJid,
-        body: `El administrador confirmó la transferencia del retiro ${target.code} por ${money(target.approvedAmount)}. La solicitud quedó finalizada.` })
+        body: `✅ Tu retiro de ${money(target.approvedAmount)} fue transferido.` })
       if (mediaData && mediaMime) await tx.insert(outgoingMessages).values({ dedupeKey: `client:payout-proof:${target.id}`,
         requestId: target.id, recipientJid: target.contactJid,
-        body: `Comprobante de transferencia del retiro ${target.code}`, mediaData, mediaMime })
+        body: 'Comprobante de tu retiro', mediaData, mediaMime })
       return true
     })
     await this.queue(`admin:payout-confirmed:${message.id}`, message.senderJid,
@@ -1175,16 +1181,14 @@ export class FlowService {
     const approved = await this.db.select().from(requests).where(eq(requests.status, 'approved')).limit(100)
     for (const request of approved) {
       if (request.kind === 'withdrawal' && this.withdrawalIsLive(request.contactJid)) {
-        const queued = await this.db.transaction(async tx => {
+        await this.db.transaction(async tx => {
           const updated = await tx.update(requests).set({ status: 'processing', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows !== 1) return false
           await tx.insert(webgunJobs).values({ requestId: request.id })
           return true
         })
-        if (queued) await this.queue(`client:withdrawing:${request.id}`, request.contactJid,
-          `Estoy comprobando el saldo de tu retiro ${request.code}. Te avisaré cuando el descuento quede confirmado.`, request.id)
-        continue
+        continue // Sin aviso intermedio: el cliente recibe solo el resultado.
       }
       if (request.kind === 'withdrawal' && this.config.whatsappMode === 'evolution') {
         const updated = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
@@ -1216,16 +1220,14 @@ export class FlowService {
           }
           continue
         }
-        const queued = await this.db.transaction(async tx => {
+        await this.db.transaction(async tx => {
           const updated = await tx.update(requests).set({ status: 'processing', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows !== 1) return false
           await tx.insert(webgunJobs).values({ requestId: request.id })
           return true
         })
-        if (queued) await this.queue(`client:recharging:${request.id}`, request.contactJid,
-          `Tu recarga ${request.code} por ${money(request.approvedAmount)} ya pasó a la etapa final. Te avisaré apenas quede aplicada en tu cuenta.`, request.id)
-        continue
+        continue // Sin aviso intermedio: el cliente recibe solo el resultado.
       }
       if (request.kind === 'registration' && this.registrationIsLive(request.contactJid)) {
         const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
@@ -1237,16 +1239,14 @@ export class FlowService {
             `${request.code}: este WhatsApp ya está vinculado a la cuenta ${linked.user}. Revisa la solicitud; no se creó otra cuenta.`, request.id)
           continue
         }
-        const queued = await this.db.transaction(async tx => {
+        await this.db.transaction(async tx => {
           const updated = await tx.update(requests).set({ status: 'processing', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows !== 1) return false
           await tx.insert(webgunJobs).values({ requestId: request.id })
           return true
         })
-        if (queued) await this.queue(`client:creating:${request.id}`, request.contactJid,
-          `¡Vamos avanzando! ✨ Estamos preparando tu cuenta ${request.code}. Te enviaré los datos cuando esté lista.`, request.id)
-        continue
+        continue // Sin aviso intermedio: el cliente recibe solo el resultado.
       }
       await this.db.update(requests).set({ status: 'simulated', updatedAt: new Date() }).where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
     }
@@ -1256,10 +1256,10 @@ export class FlowService {
     for (const { request } of decided) {
       if (request.status === 'simulated') {
         await this.queue(`client:decision:${request.id}`, request.contactJid,
-          `Tu solicitud ${request.code} fue aprobada por ${money(request.approvedAmount)}. SIMULACIÓN: no se creó cuenta, no se recargó saldo y no se realizó ningún retiro.`, request.id)
+          `✅ Aprobado por ${money(request.approvedAmount)}. (Simulación: no se aplicó en la plataforma.)`, request.id)
       } else {
         const reason = await this.agent.rejectionMessage(request.adminReason ?? '')
-        await this.queue(`client:decision:${request.id}`, request.contactJid, `${request.code}: ${reason}`, request.id)
+        await this.queue(`client:decision:${request.id}`, request.contactJid, reason, request.id)
       }
     }
   }
