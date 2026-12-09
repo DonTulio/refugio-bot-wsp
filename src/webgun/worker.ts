@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, lt, lte, or } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, balanceQueries, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
+import { admins, balanceQueries, contacts, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { seal } from '../security/sealed.js'
 import { allowedWithdrawalAmount, withdrawalMinimum } from '../flow/withdrawal.js'
 import { hasDebitedWithdrawal } from '../flow/withdrawal-history.js'
@@ -101,7 +101,10 @@ export class WebgunWorker {
   }
 
   private async complete(request: Request, result: RegistrationResult): Promise<void> {
-    const message = `¡Bienvenido a Entretenimiento El Refugio! 🎉 Tu cuenta está lista y tienes $${result.amount.toLocaleString('es-CL')} de bienvenida.\nUsuario: ${result.user}\nContraseña: ${result.password}\nAcceso directo: ${result.accessUrl}\nGuarda estos datos: son tus credenciales para volver a entrar.`
+    const [contact] = await this.db.select({ customerName: contacts.customerName }).from(contacts)
+      .where(eq(contacts.jid, request.contactJid)).limit(1)
+    const name = contact?.customerName ? `, ${contact.customerName}` : ''
+    const message = `¡Bienvenido${name} a Entretenimiento El Refugio! 🎉 Tu cuenta está lista y tienes $${result.amount.toLocaleString('es-CL')} de bienvenida.\nUsuario: ${result.user}\nContraseña: ${result.password}\nAcceso directo: ${result.accessUrl}\nGuarda estos datos: son tus credenciales para volver a entrar.`
     await this.db.transaction(async tx => {
       const jobUpdated = await tx.update(webgunJobs).set({ status: 'done', leaseUntil: null, errorCode: null,
         updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, request.id), eq(webgunJobs.status, 'submitting')))

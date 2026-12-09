@@ -1,0 +1,1 @@
+ALTER TABLE `contacts` ADD `customer_name` varchar(80);

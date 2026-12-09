@@ -47,3 +47,12 @@ export function mentionsPlaying(text: string): boolean {
 export function accessLinkDue(lastSentAt: Date | null | undefined, now: Date): boolean {
   return !lastSentAt || now.getTime() - lastSentAt.getTime() >= ACCESS_RESEND_MS
 }
+
+// Nombre o apodo declarado por el cliente. No se valida contra nada: solo se limpia.
+export function customerNameFrom(text: string): string | null {
+  let value = text.replace(/\s+/g, ' ').trim()
+  value = value.replace(/^(?:¡?hola[,!.\s]*)?(?:me llamo|mi nombre es|mi apodo es|soy|me dicen|d[ií]me|ll[aá]mame)\s+/i, '')
+  value = value.replace(/[.!¡¿?,;:]+$/, '').trim()
+  if (!value || value.length > 60 || /[<>{}[\]\\]|https?:\/\/|www\./i.test(value) || /\d{5,}/.test(value)) return null
+  return value
+}

@@ -25,6 +25,8 @@ export const auditEvents = mysqlTable('audit_events', {
 export const contacts = mysqlTable('contacts', {
   jid: varchar('jid', { length: 100 }).primaryKey(),
   name: varchar('name', { length: 120 }),
+  // Nombre o apodo que la persona dio al registrarse (name es el del perfil de WhatsApp y cambia solo).
+  customerName: varchar('customer_name', { length: 80 }),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   lastMessageAt: timestamp('last_message_at').notNull().defaultNow(),
 })

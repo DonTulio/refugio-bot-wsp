@@ -19,6 +19,7 @@ function fixture(linked = true) {
     proofs: [] as Array<Record<string, any>>,
     locks: [] as Array<Record<string, any>>,
     accounts: (linked ? [{ webgunUser: 'Zuca', user: 'Zuca' }] : []) as Array<Record<string, any>>,
+    contacts: [{ jid, customerName: null }] as Array<Record<string, any>>,
   }
   function rows(table: unknown): Array<Record<string, any>> {
     if (table === requests) return state.requests
@@ -29,7 +30,8 @@ function fixture(linked = true) {
     if (table === admins) return [{ id: 'admin-1', jid: '56911111111@s.whatsapp.net', whatsappJid: '56911111111@s.whatsapp.net' }]
     if (table === webgunAccounts) return state.accounts
     if (table === transferSettings) return [{ instructions: 'Banco de prueba' }]
-    if (table === incomingMessages || table === contacts) return []
+    if (table === contacts) return state.contacts
+    if (table === incomingMessages) return []
     throw new Error('Tabla no simulada')
   }
   const db = {
@@ -479,4 +481,35 @@ test('a withdrawal is confirmed with a plain «sí»', async () => {
   assert.equal(withdrawal.status, 'awaiting_client_confirmation')
   assert.match((await send('sí')).join(' '), /Confirmado/)
   assert.equal(withdrawal.status, 'approved')
+})
+
+test('registration asks for a name or nickname before notifying the administrator', async () => {
+  const { state, send } = fixture(false)
+  assert.match((await send('Quiero jugar')).join(' '), /¿cómo te llamas\? Puede ser tu nombre o apodo/i)
+  const registration = state.requests[0]
+  assert.equal(registration.kind, 'registration')
+  assert.equal(registration.status, 'collecting')
+  assert.match((await send('Hola')).join(' '), /necesito tu nombre o apodo/i)
+  assert.match((await send('quiero recargar')).join(' '), /necesito tu nombre o apodo/i)
+  assert.equal(registration.status, 'collecting')
+  assert.match((await send('Me llamo Pato.')).join(' '), /¡Gracias, Pato! ✨ Pedí tu cuenta/)
+  assert.equal(registration.status, 'awaiting_approval')
+  assert.equal(state.contacts[0].customerName, 'Pato')
+})
+
+test('a customer can cancel the registration while it waits for the name', async () => {
+  const { state, send } = fixture(false)
+  await send('Quiero jugar')
+  assert.match((await send('cancelar')).join(' '), /no crearé tu cuenta/i)
+  assert.equal(state.requests[0].status, 'cancelled')
+})
+
+test('a known name skips the question and is used in greetings', async () => {
+  const unlinked = fixture(false)
+  unlinked.state.contacts[0].customerName = 'Pato'
+  assert.match((await unlinked.send('Quiero jugar')).join(' '), /¡Listo, Pato! ✨ Pedí tu cuenta/)
+  assert.equal(unlinked.state.requests[0].status, 'awaiting_approval')
+  const linked = fixture()
+  linked.state.contacts[0].customerName = 'Pato'
+  assert.match((await linked.send('Hola')).join(' '), /¡Hola de nuevo, Pato!/)
 })

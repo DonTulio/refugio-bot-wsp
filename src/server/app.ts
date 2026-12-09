@@ -172,7 +172,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
 
   app.get('/api/admin/contacts', async (request, reply) => {
     if (!await adminAccess(request, reply)) return
-    const rows = await db.select({ jid: contacts.jid, name: contacts.name, createdAt: contacts.createdAt,
+    const rows = await db.select({ jid: contacts.jid, name: contacts.name, customerName: contacts.customerName, createdAt: contacts.createdAt,
       lastMessageAt: contacts.lastMessageAt, webgunUser: webgunAccounts.webgunUser, adminId: admins.id })
       .from(contacts).leftJoin(webgunAccounts, eq(webgunAccounts.contactJid, contacts.jid))
       .leftJoin(admins, eq(admins.whatsappJid, contacts.jid))

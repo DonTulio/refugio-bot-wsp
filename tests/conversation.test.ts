@@ -58,3 +58,13 @@ test('access requests are recognized and the greeting resend waits a few hours',
   assert.equal(accessLinkDue(new Date(now.getTime() - 60_000), now), false)
   assert.equal(accessLinkDue(new Date(now.getTime() - ACCESS_RESEND_MS), now), true)
 })
+
+test('a name or nickname is taken as written, without validation beyond basic cleanup', async () => {
+  const { customerNameFrom } = await import('../src/flow/conversation.js')
+  assert.equal(customerNameFrom('Me llamo Juan Pérez.'), 'Juan Pérez')
+  assert.equal(customerNameFrom('soy el Pato'), 'el Pato')
+  assert.equal(customerNameFrom('Cata 🌸'), 'Cata 🌸')
+  assert.equal(customerNameFrom('   '), null)
+  assert.equal(customerNameFrom('mira https://example.com'), null)
+  assert.equal(customerNameFrom('x'.repeat(61)), null)
+})

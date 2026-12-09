@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { buildThread, isOpen, kindLabel, openRequestFor, phoneOf, sameDay, statusLabel,
   type IncomingRow, type OutgoingRow, type RequestSummary, type ThreadItem } from './thread'
 
-type ContactRow = { jid: string; name: string | null; webgunUser: string | null; lastMessageAt: string; isAdmin?: boolean }
+type ContactRow = { jid: string; name: string | null; customerName?: string | null; webgunUser: string | null; lastMessageAt: string; isAdmin?: boolean }
 
 const props = defineProps<{ contacts: ContactRow[]; requests: RequestSummary[]; tick: number; adminJid: string | null; busy: boolean }>()
 const emit = defineEmits<{ select: [jid: string]; retry: [id: number] }>()
@@ -26,12 +26,12 @@ const allContacts = computed<ContactRow[]>(() => {
 const filtered = computed(() => {
   const term = search.value.trim().toLocaleLowerCase('es')
   if (!term) return allContacts.value
-  return allContacts.value.filter(contact => [contact.name, contact.jid, contact.webgunUser]
+  return allContacts.value.filter(contact => [contact.customerName, contact.name, contact.jid, contact.webgunUser]
     .some(value => value?.toLocaleLowerCase('es').includes(term)))
 })
 const current = computed(() => allContacts.value.find(contact => contact.jid === selected.value))
 
-function title(contact: ContactRow) { return contact.isAdmin ? `${contact.name ?? 'Administrador'} (admin)` : contact.name || phoneOf(contact.jid) }
+function title(contact: ContactRow) { return contact.isAdmin ? `${contact.name ?? 'Administrador'} (admin)` : contact.customerName || contact.name || phoneOf(contact.jid) }
 function money(value: number | null) { return value === null ? 'sin monto' : `$${value.toLocaleString('es-CL')}` }
 function time(date: Date) { return date.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) }
 function day(date: Date) {

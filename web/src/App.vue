@@ -6,7 +6,7 @@ import { kindLabel, phoneOf, statusLabel } from './thread'
 type Session = { username: string; csrfToken: string }
 type AdminInfo = { whatsappJid: string | null; whatsappMode: string; webgunRegistrationMode: string; webgunRegistrationRestricted: boolean; webgunRechargeMode: string; webgunRechargeRestricted: boolean; webgunWithdrawalMode: string; webgunWithdrawalRestricted: boolean; agentEnabled: boolean; model: string }
 type RequestRow = { id: string; code: string; contactJid: string; kind: string; status: string; requestedAmount: number | null; approvedAmount: number | null; hasProof: number; summary: string | null }
-type ContactRow = { jid: string; name: string | null; webgunUser: string | null; lastMessageAt: string; isAdmin: boolean }
+type ContactRow = { jid: string; name: string | null; customerName: string | null; webgunUser: string | null; lastMessageAt: string; isAdmin: boolean }
 const session = ref<Session | null>(null)
 const admin = ref<AdminInfo | null>(null)
 const requests = ref<RequestRow[]>([])

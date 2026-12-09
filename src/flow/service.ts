@@ -9,7 +9,7 @@ import { seal, unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
 import { allowedWithdrawalAmount, clientWithdrawalDecision, FIRST_WITHDRAWAL_MINIMUM, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination, withdrawalMinimum } from './withdrawal.js'
 import { hasDebitedWithdrawal } from './withdrawal-history.js'
-import { acceptsInvitation, accessLinkDue, asksForAccess, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, mentionsPlaying, type Incoming } from './conversation.js'
+import { acceptsInvitation, accessLinkDue, asksForAccess, batchReady, combineMessages, customerNameFrom, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, mentionsPlaying, type Incoming } from './conversation.js'
 import { correctedProofDecisionAllowed, latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
 const REMINDER_MS = 30 * 60 * 1000
@@ -87,6 +87,7 @@ function pendingStatusMessage(request: Request): string {
   if (request.kind === 'withdrawal' && request.status === 'collecting') {
     return `Tu retiro${amount} espera la cuenta de destino: banco, tipo y número en un solo mensaje. Para anularlo, escribe «cancelar».`
   }
+  if (request.kind === 'registration' && request.status === 'collecting') return 'Para crear tu cuenta, dime tu nombre o apodo.'
   if (request.kind === 'registration') return 'Tu cuenta está en revisión. Te escribo apenas esté lista.'
   const stage = request.status === 'collecting' ? 'esperando información' : request.status === 'processing' ? 'en proceso' : 'pendiente de revisión'
   return `Tu ${label(request.kind)} sigue ${stage}.`
@@ -223,6 +224,12 @@ export class FlowService {
     } catch (error) { if (!duplicate(error)) throw error }
   }
 
+  private async customerName(jid: string): Promise<string | null> {
+    const [contact] = await this.db.select({ customerName: contacts.customerName }).from(contacts)
+      .where(eq(contacts.jid, jid)).limit(1)
+    return contact?.customerName ?? null
+  }
+
   private async ensureContact(jid: string) {
     await this.db.insert(contacts).values({ jid }).onDuplicateKeyUpdate({ set: { lastMessageAt: new Date() } })
   }
@@ -357,6 +364,11 @@ export class FlowService {
       return
     }
     if (defersRegistration(incomingText)) {
+      if (active?.kind === 'registration' && active.status === 'collecting') {
+        await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+        active = undefined
+      }
       await this.queue(`client:registration-deferred:${message.id}`, message.senderJid,
         `Entendido, no iniciaré tu registro. Cuando quieras crear tu cuenta, escríbeme «quiero jugar».${active ? ` Tu ${label(active.kind)} sigue pendiente${cancelHint(active)}.` : ''}`)
       return
@@ -498,6 +510,28 @@ export class FlowService {
         `Recibí tu comprobante${validAmount(amount) ? ` por ${money(amount)}` : ''}. Te aviso cuando esté cargado.${this.rechargeIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
       return
     }
+    if (active?.status === 'collecting' && active.kind === 'registration') {
+      if (/^(?:mejor\s+)?(?:cancela|cancelar|olv[ií]dalo|no quiero|ya no)\b/i.test(incomingText)) {
+        const cancelled = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
+          .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+        if (cancelled[0].affectedRows === 1) await this.queue(`client:registration-cancelled:${active.id}`, message.senderJid,
+          'Listo, no crearé tu cuenta. Cuando quieras, escríbeme «quiero jugar».')
+        return
+      }
+      const name = message.mediaData || greetingOnly(incomingText) || explicitOperationKind(incomingText) ||
+        /\b(?:jugar|cuenta|registr\w*|recarg\w*|retir\w*)\b/i.test(incomingText) ? null : customerNameFrom(incomingText)
+      if (!name) {
+        await this.queue(`client:registration-name:${message.id}`, message.senderJid,
+          'Para crear tu cuenta necesito tu nombre o apodo. Escríbelo en un mensaje corto.')
+        return
+      }
+      await this.db.update(contacts).set({ customerName: name }).where(eq(contacts.jid, message.senderJid))
+      const ready = await this.db.update(requests).set({ status: 'awaiting_approval', updatedAt: new Date(),
+        nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      if (ready[0].affectedRows === 1) await this.queue(`client:new:${active.id}`, message.senderJid,
+        `¡Gracias, ${name}! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
+      return
+    }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
       if (message.mediaData) {
         await this.queue(`client:withdrawal-photo:${message.id}`, message.senderJid,
@@ -634,9 +668,10 @@ export class FlowService {
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       const canRegister = this.registrationIsLive(message.senderJid) || this.config.whatsappMode === 'mock'
       const access = linked ? await this.accessLine(message.senderJid, linked.user, false) : null
+      const name = linked ? await this.customerName(message.senderJid) : null
       await this.queueWithAccess(`client:${linked ? 'welcome-linked' : canRegister ? 'welcome-new' : 'welcome-unavailable'}:${message.id}`,
         message.senderJid, linked
-          ? `¡Hola de nuevo! 👋 Qué bueno verte en Entretenimiento El Refugio. Tu usuario es ${linked.user}. ¿Te ayudo con una recarga, un retiro o alguna consulta?`
+          ? `¡Hola de nuevo${name ? `, ${name}` : ''}! 👋 Qué bueno verte en Entretenimiento El Refugio. Tu usuario es ${linked.user}. ¿Te ayudo con una recarga, un retiro o alguna consulta?`
           : canRegister ? '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. ¿Te gustaría crear tu cuenta para empezar a jugar?'
             : '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. En este momento no estamos creando cuentas por WhatsApp; escríbenos más adelante y con gusto te ayudamos.', access)
       return
@@ -743,8 +778,9 @@ export class FlowService {
       const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (linked) {
+        const name = await this.customerName(message.senderJid)
         await this.queueWithAccess(`client:linked:${message.id}`, message.senderJid,
-          `¡Hola de nuevo! 👋 Ya tienes tu cuenta en Entretenimiento El Refugio. Tu usuario es ${linked.user}. Si quieres seguir jugando, puedo ayudarte a recargar o solicitar un retiro.`,
+          `¡Hola de nuevo${name ? `, ${name}` : ''}! 👋 Ya tienes tu cuenta en Entretenimiento El Refugio. Tu usuario es ${linked.user}. Si quieres seguir jugando, puedo ayudarte a recargar o solicitar un retiro.`,
           await this.accessLine(message.senderJid, linked.user, true))
         return
       }
@@ -849,15 +885,17 @@ export class FlowService {
     const amount = intent.kind === 'registration' ? 5000
       : intent.kind === 'recharge' ? latestRechargeAmount(message.text ?? '')
         : validAmount(intent.amount) ? intent.amount : null
-    const status = intent.kind === 'registration' ? 'awaiting_approval' : 'collecting'
+    const knownName = intent.kind === 'registration' ? await this.customerName(message.senderJid) : null
+    const status = intent.kind === 'registration' && knownName ? 'awaiting_approval' : 'collecting'
     const id = randomUUID()
     const requestCode = code()
     await this.db.insert(requests).values({ id, code: requestCode, contactJid: message.senderJid,
       kind: intent.kind, status, requestedAmount: amount, summary: message.text?.slice(0, 1000),
       nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
     if (intent.kind === 'registration') {
-      await this.queue(`client:new:${id}`, message.senderJid,
-        `¡Listo! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
+      await this.queue(`client:new:${id}`, message.senderJid, knownName
+        ? `¡Listo, ${knownName}! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`
+        : '¡Genial! ✨ Para crear tu cuenta, ¿cómo te llamas? Puede ser tu nombre o apodo.')
     } else if (intent.kind === 'recharge') {
       const instructions = await this.transferInstructions()
       const proofMessage = message.mediaData ? message : proof ? { ...message, mediaData: proof.mediaData, mediaMime: proof.mediaMime } : null
@@ -1163,8 +1201,9 @@ export class FlowService {
       const [account] = request.kind === 'recharge'
         ? await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1) : []
+      const name = await this.customerName(request.contactJid)
       await this.queue(`admin:request:${request.id}:${jid}`, jid,
-        `${label(request.kind).toUpperCase()}${live ? '' : ' (simulación)'} · ${request.code}\n${account ? `${account.user} · ` : ''}${phone(request.contactJid)}\n${request.kind === 'recharge'
+        `${label(request.kind).toUpperCase()}${live ? '' : ' (simulación)'} · ${request.code}\n${name ? `${name} · ` : ''}${account ? `${account.user} · ` : ''}${phone(request.contactJid)}\n${request.kind === 'recharge'
           ? `${request.requestedAmount === null ? 'Monto: no indicado' : `Monto indicado: ${money(request.requestedAmount)}`} · foto adjunta\nResponde «sí 15000» con el monto o «rechazo: motivo».`
           : `Saldo inicial: ${money(request.requestedAmount)}\nResponde «sí», «sí MONTO» o «rechazo: motivo».`}`, request.id)
       if (request.kind === 'recharge' && request.hasProof) {
