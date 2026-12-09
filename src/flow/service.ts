@@ -528,7 +528,8 @@ export class FlowService {
       await this.db.update(contacts).set({ customerName: name }).where(eq(contacts.jid, message.senderJid))
       const ready = await this.db.update(requests).set({ status: 'awaiting_approval', updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
-      if (ready[0].affectedRows === 1) await this.queue(`client:new:${active.id}`, message.senderJid,
+      // Clave propia: client:new:<id> ya la usó la pregunta por el nombre y la repetida se descartaría en silencio.
+      if (ready[0].affectedRows === 1) await this.queue(`client:registration-named:${active.id}`, message.senderJid,
         `¡Gracias, ${name}! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
       return
     }

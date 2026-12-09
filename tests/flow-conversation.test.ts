@@ -48,6 +48,9 @@ function fixture(linked = true) {
     insert(table: unknown) { return { values(value: Record<string, any>) {
       const perform = () => {
         const target = rows(table)
+        // Igual que el índice único de MySQL: una clave repetida no se guarda.
+        if (table === outgoingMessages && target.some(row => row.dedupeKey === value.dedupeKey))
+          throw Object.assign(new Error('Duplicate entry'), { code: 'ER_DUP_ENTRY' })
         if ((table === balanceQueries || table === pendingRechargeProofs) && target.length) Object.assign(target[0], value)
         else if (table !== contacts) target.push({ hasProof: 0, ...value })
         return [{ affectedRows: 1 }]
