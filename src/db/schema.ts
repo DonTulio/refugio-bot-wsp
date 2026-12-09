@@ -92,6 +92,9 @@ export const webgunAccounts = mysqlTable('webgun_accounts', {
   contactJid: varchar('contact_jid', { length: 100 }).primaryKey().references(() => contacts.jid),
   webgunUser: varchar('webgun_user', { length: 20 }).notNull().unique(),
   requestId: varchar('request_id', { length: 36 }).notNull().unique().references(() => requests.id),
+  // Enlace de acceso de WebGun cifrado con WEBGUN_MESSAGE_KEY: se reenvía si el cliente borró el chat.
+  accessUrlSealed: longtext('access_url_sealed'),
+  accessSentAt: timestamp('access_sent_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 })
 

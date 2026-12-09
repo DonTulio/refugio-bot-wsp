@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination } from '../src/flow/withdrawal.js'
+import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination, withdrawalMinimum } from '../src/flow/withdrawal.js'
 
-test('withdrawal starts at 10,001 CLP and fits the WebGun amount field', () => {
-  assert.equal(allowedWithdrawalAmount(10000), false)
-  assert.equal(allowedWithdrawalAmount(10001), true)
+test('the first withdrawal starts at 10,000 and later ones accept any amount within the WebGun field', () => {
+  assert.equal(withdrawalMinimum(false), 10_000)
+  assert.equal(withdrawalMinimum(true), 1)
+  assert.equal(allowedWithdrawalAmount(9_999), false)
+  assert.equal(allowedWithdrawalAmount(10_000), true)
+  assert.equal(allowedWithdrawalAmount(500, withdrawalMinimum(true)), true)
+  assert.equal(allowedWithdrawalAmount(0, withdrawalMinimum(true)), false)
+  assert.equal(allowedWithdrawalAmount(100_000_000, withdrawalMinimum(true)), false)
   assert.equal(allowedWithdrawalAmount(99_999_999), true)
   assert.equal(allowedWithdrawalAmount(100_000_000), false)
 })
@@ -38,4 +43,15 @@ test('uncertain WebGun debit requires an explicit manual reconciliation answer',
   assert.equal(manualDebitDecision('descuento confirmado'), 'debited')
   assert.equal(manualDebitDecision('sin descuento'), 'not_debited')
   assert.equal(manualDebitDecision('parece descontado'), 'unclear')
+})
+
+test('only debited or simulated withdrawals unlock amounts below the first minimum', async () => {
+  const { hasDebitedWithdrawal } = await import('../src/flow/withdrawal-history.js')
+  const dbWith = (rows: Array<Record<string, unknown>>) => ({ select: () => ({ from: () => ({ where: () => ({
+    limit: async () => rows }) }) }) }) as any
+  assert.equal(await hasDebitedWithdrawal(dbWith([]), 'x'), false)
+  assert.equal(await hasDebitedWithdrawal(dbWith([{ kind: 'withdrawal', status: 'completed' }]), 'x'), true)
+  assert.equal(await hasDebitedWithdrawal(dbWith([{ kind: 'withdrawal', status: 'simulated' }]), 'x'), true)
+  assert.equal(await hasDebitedWithdrawal(dbWith([{ kind: 'withdrawal', status: 'cancelled' }]), 'x'), false)
+  assert.equal(await hasDebitedWithdrawal(dbWith([{ kind: 'recharge', status: 'completed' }]), 'x'), false)
 })

@@ -1,5 +1,15 @@
-export function allowedWithdrawalAmount(value: number | null): value is number {
-  return value !== null && Number.isSafeInteger(value) && value >= 10_001 && value <= 99_999_999
+// El primer retiro de un cliente parte en 10.000; desde el segundo basta cualquier monto que el saldo permita.
+export const FIRST_WITHDRAWAL_MINIMUM = 10_000
+export const MAX_WITHDRAWAL = 99_999_999
+// Estados de un retiro cuyo descuento ya ocurrió (o se simuló en modo demo).
+export const DEBITED_WITHDRAWAL_STATUSES = ['awaiting_payout', 'completed', 'simulated'] as const
+
+export function withdrawalMinimum(hasDebitedWithdrawal: boolean): number {
+  return hasDebitedWithdrawal ? 1 : FIRST_WITHDRAWAL_MINIMUM
+}
+
+export function allowedWithdrawalAmount(value: number | null, minimum = FIRST_WITHDRAWAL_MINIMUM): value is number {
+  return value !== null && Number.isSafeInteger(value) && value >= Math.max(1, minimum) && value <= MAX_WITHDRAWAL
 }
 
 export function validWithdrawalDestination(text: string): boolean {

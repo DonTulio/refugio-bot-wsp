@@ -30,3 +30,20 @@ export function greetingOnly(text: string): boolean {
 export function acceptsInvitation(text: string): boolean {
   return /^(?:s[ií]|claro|dale|bueno|ya|ok|vamos|por supuesto|me gustar[ií]a)[!.,¡\s]*$/i.test(text.trim())
 }
+
+// Reenvío del enlace de acceso: mucha gente borra el chat y pierde el enlace del alta.
+export const ACCESS_RESEND_MS = 3 * 60 * 60 * 1000
+
+export function asksForAccess(text: string): boolean {
+  const value = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  return /\b(?:link|enlace|acceso|acceder|entrar|entro|ingresar|ingreso|iniciar sesion|login|url|pagina|direccion)\b/.test(value)
+}
+
+export function mentionsPlaying(text: string): boolean {
+  return /\bjugar\b/i.test(text)
+}
+
+// Al saludar el enlace se reenvía como máximo una vez cada pocas horas; si lo pide, siempre.
+export function accessLinkDue(lastSentAt: Date | null | undefined, now: Date): boolean {
+  return !lastSentAt || now.getTime() - lastSentAt.getTime() >= ACCESS_RESEND_MS
+}

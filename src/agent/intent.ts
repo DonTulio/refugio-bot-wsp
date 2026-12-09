@@ -172,7 +172,7 @@ function explicitAdminDecision(text: string): AdminIntent | null {
     return amounts.length === 1 ? { decision: 'approve', amount: amounts[0], reason: '' } : UNCLEAR
   }
   const approval = '(?:s[ií]|ok|okay|aprobar|aprueba|apruebo|aprobado|confirmo|autorizo)'
-  const amountReply = answer.match(new RegExp(`^${approval}[\\s,;:]+(?:con|por|monto(?: de)?|saldo(?: de)?)\\s+\\$?((?:\\d{1,3}(?:[.,]\\d{3})+|\\d{1,15}))[.!]*$`))
+  const amountReply = answer.match(new RegExp(`^${approval}[\\s,;:]+(?:(?:con|por|monto(?: de)?|saldo(?: de)?)\\s+)?\\$?((?:\\d{1,3}(?:[.,]\\d{3})+|\\d{1,15}))[.!]*$`))
   if (amountReply) {
     const amount = Number(amountReply[1].replace(/[^\d]/g, ''))
     return Number.isSafeInteger(amount) && amount > 0
@@ -208,7 +208,7 @@ const blockedResult = z.strictObject({ intro: z.string().min(8).max(140) })
 const HELP: Record<string, string> = {
   register: '¡Te ayudo a empezar en Entretenimiento El Refugio! Si quieres crear tu cuenta, dime «quiero jugar». Te escribiré por aquí apenas esté lista.',
   recharge: '¡Claro! Dime cuánto quieres cargar, por ejemplo «14 mil», y envíame el comprobante de la transferencia. Revisaremos todo antes de cargar el saldo.',
-  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y verificaré tu saldo en Entretenimiento El Refugio. El mínimo es $10.001; si alcanza, te preguntaré el monto. Después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
+  withdrawal: 'Te ayudo con el retiro. Si no sabes cuánto sacar, dime «quiero retirar» y verificaré tu saldo en Entretenimiento El Refugio. El primer retiro es desde $10.000 y los siguientes pueden ser de cualquier monto que permita tu saldo; si alcanza, te preguntaré el monto. Después confirmarás la cuenta de destino y volveremos a verificar el saldo antes del descuento.',
   balance: 'Puedes ver tu saldo en tu cuenta de Entretenimiento El Refugio. Si quieres retirar, dime «quiero retirar» y verificaré tu saldo actual. Si cambió desde la última consulta, escribe «cambió mi saldo» para verificarlo de nuevo. Consultarlo no inicia una recarga ni un descuento.',
   status: 'Si ya tienes una solicitud en curso, te avisaré cuando cambie su estado. También puedes escribirme para consultarla.',
   other: '¡Hola! 👋 Soy el asistente de Entretenimiento El Refugio. Puedo ayudarte a crear una cuenta, recargar saldo o solicitar un retiro. Cuéntame qué necesitas y vamos paso a paso.',

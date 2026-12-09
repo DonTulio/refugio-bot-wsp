@@ -90,3 +90,46 @@ test('an injected administrator reply tied to a request remains undecided', asyn
   assert.equal(target.status, 'awaiting_approval')
   assert.equal(queued[0].dedupeKey, 'admin:clarify:28')
 })
+
+function rechargeAdminFixture(requestedAmount: number | null) {
+  const queued: Array<{ dedupeKey: string; body: string }> = []
+  const target: Record<string, any> = { id: 'request-9', code: 'R0000ABCD', assignedAdminId: 'assigned-admin',
+    contactJid: '56912345678@s.whatsapp.net', kind: 'recharge', status: 'awaiting_approval', requestedAmount, hasProof: 1 }
+  const db: any = {
+    select: () => ({ from(table: unknown) {
+      const rows = table === requests ? [target] : []
+      const chain = { where: () => chain, orderBy: () => chain, limit: async () => rows }
+      return chain
+    } }),
+    update: () => ({ set: (value: Record<string, unknown>) => ({ where: async () => {
+      Object.assign(target, value)
+      return [{ affectedRows: 1 }]
+    } }) }),
+    insert: () => ({ values: async (row: { dedupeKey?: string; body?: string }) => {
+      if (row.dedupeKey) queued.push(row as { dedupeKey: string; body: string })
+    } }),
+    transaction: (callback: (tx: unknown) => Promise<unknown>) => callback(db),
+  }
+  const flow = new FlowService({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna' } as AppConfig, db as Database)
+  const decide = (id: number, text: string) => (flow as unknown as { receiveAdmin(message: Incoming, adminId: string): Promise<void> })
+    .receiveAdmin({ id, senderJid: '56939273559@s.whatsapp.net', text, quotedMessageId: null, mediaData: null } as Incoming, 'assigned-admin')
+  return { queued, target, decide }
+}
+
+test('a photo-only recharge needs the administrator to state the amount', async () => {
+  const { queued, target, decide } = rechargeAdminFixture(null)
+  await decide(30, 'sí R0000ABCD')
+  assert.equal(queued[0].dedupeKey, 'admin:amount-missing:30')
+  assert.match(queued[0].body, /indica el monto/i)
+  assert.equal(target.status, 'awaiting_approval')
+  await decide(31, 'sí 15000 R0000ABCD')
+  assert.equal(target.status, 'approved')
+  assert.equal(target.approvedAmount, 15_000)
+})
+
+test('the administrator amount prevails over the amount the customer reported', async () => {
+  const { target, decide } = rechargeAdminFixture(12_000)
+  await decide(32, 'aprobado 15.000 R0000ABCD')
+  assert.equal(target.status, 'approved')
+  assert.equal(target.approvedAmount, 15_000)
+})

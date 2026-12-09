@@ -5,10 +5,11 @@ import type { Database } from '../db/client.js'
 import { admins, auditEvents, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { IntentAgent, amountsIn, defersRegistration, explicitOperationKind, suspiciousInstruction, unsafeClientOperation } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
-import { unseal } from '../security/sealed.js'
+import { seal, unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
-import { allowedWithdrawalAmount, clientWithdrawalDecision, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination } from './withdrawal.js'
-import { acceptsInvitation, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, type Incoming } from './conversation.js'
+import { allowedWithdrawalAmount, clientWithdrawalDecision, FIRST_WITHDRAWAL_MINIMUM, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination, withdrawalMinimum } from './withdrawal.js'
+import { hasDebitedWithdrawal } from './withdrawal-history.js'
+import { acceptsInvitation, accessLinkDue, asksForAccess, batchReady, combineMessages, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, mentionsPlaying, type Incoming } from './conversation.js'
 import { correctedProofDecisionAllowed, latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
 const REMINDER_MS = 30 * 60 * 1000
@@ -26,9 +27,14 @@ export function duplicate(error: unknown): boolean {
 }
 function code(): string { return `R${randomBytes(4).toString('hex').toUpperCase()}` }
 function money(amount: number | null): string { return amount === null ? 'sin monto indicado' : `$${amount.toLocaleString('es-CL')}` }
-const MIN_WITHDRAWAL = 10_001
-function insufficientBalanceMessage(balance: number): string {
-  return `Tu último saldo verificado en Entretenimiento El Refugio fue ${money(balance)}. Para retirar necesitas al menos $10.001. Si tu saldo cambió, escribe «cambió mi saldo» y lo verificaré de nuevo.`
+function insufficientBalanceMessage(balance: number, minimum: number): string {
+  return `Tu último saldo verificado en Entretenimiento El Refugio fue ${money(balance)}. ${minimum > 1 ? `Tu primer retiro debe ser de al menos ${money(minimum)}` : 'No tienes saldo para retirar'}. Si tu saldo cambió, escribe «cambió mi saldo» y lo verificaré de nuevo.`
+}
+function minimumNote(minimum: number): string {
+  return minimum > 1 ? ` Tu primer retiro debe ser de al menos ${money(minimum)}.` : ''
+}
+function balanceReadyMessage(balance: number): string {
+  return `Tu saldo consultado fue ${money(balance)}. ¿Cuánto quieres retirar?`
 }
 function asksToCashCheque(text: string): boolean { return /\bcobr\w*\b.{0,30}\bcheque\b/i.test(text) }
 function clearWithdrawalRequest(text: string): boolean {
@@ -47,6 +53,13 @@ function rechargeAmount(text: string): number | null {
   if (found.length === 1) return found[0]
   const small = text.trim().match(/^\$?(\d{1,3})$/)
   return small ? Number(small[1]) : null
+}
+// Desde el segundo retiro se aceptan montos pequeños: «quiero retirar 500».
+function withdrawalAmount(text: string): number | null {
+  const amount = rechargeAmount(text)
+  if (amount !== null || amountsIn(text).length) return amount
+  const small = [...text.matchAll(/\b(?:retir\w*|cobr\w*|sacar|girar)\s+(?:de\s+)?\$?\s*(\d{1,3})(?![\d.,]|\s*(?:mil|lucas?|k)\b)/gi)]
+  return small.length === 1 ? Number(small[0][1]) : null
 }
 
 function cancelHint(request: Request): string {
@@ -129,14 +142,19 @@ export class FlowService {
     await this.queue(`client:checking-balance:${messageId}`, jid, 'Voy a verificar tu saldo actual en Entretenimiento El Refugio. Te escribiré cuando tenga el resultado. ✨')
   }
 
-  private async lowBalanceReply(query: typeof balanceQueries.$inferSelect, requestedAmount?: number): Promise<string> {
+  // Mínimo del próximo retiro: 10.000 solo para el primero; después, cualquier monto.
+  private async withdrawalMinimumFor(jid: string): Promise<number> {
+    return withdrawalMinimum(await hasDebitedWithdrawal(this.db, jid))
+  }
+
+  private async lowBalanceReply(query: typeof balanceQueries.$inferSelect, minimum: number, requestedAmount?: number): Promise<string> {
     const balance = query.balance!
-    const fallback = balance < MIN_WITHDRAWAL ? insufficientBalanceMessage(balance)
+    const fallback = balance < minimum ? insufficientBalanceMessage(balance, minimum)
       : `El saldo que consulté fue ${money(balance)}, así que ${money(requestedAmount ?? null)} no alcanza en este momento. Indícame un monto menor o escribe «cambió mi saldo» para verificarlo de nuevo.`
     return this.agent.blockedReply({ reason: 'insufficient_balance', verifiedBalance: balance,
-      verifiedAt: query.updatedAt.toISOString(), minimumWithdrawal: MIN_WITHDRAWAL,
-      nextAction: balance < MIN_WITHDRAWAL
-        ? `Tu último saldo verificado fue ${money(balance)} y el mínimo es $10.001. Si cambió, escribe «cambió mi saldo» para verificarlo otra vez.`
+      verifiedAt: query.updatedAt.toISOString(), minimumWithdrawal: minimum,
+      nextAction: balance < minimum
+        ? `Tu último saldo verificado fue ${money(balance)}.${minimumNote(minimum)} Si cambió, escribe «cambió mi saldo» para verificarlo otra vez.`
         : `Tu último saldo verificado fue ${money(balance)}. Indícame un monto menor o escribe «cambió mi saldo» para verificarlo otra vez.` }, fallback)
   }
 
@@ -171,6 +189,30 @@ export class FlowService {
     try {
       await this.db.insert(outgoingMessages).values({ dedupeKey: key, recipientJid: jid, body: body.slice(0, 4000),
         requestId, mediaData, mediaMime })
+    } catch (error) { if (!duplicate(error)) throw error }
+  }
+
+  // Línea con el acceso a la plataforma. Con enlace guardado, el texto real va cifrado y el panel ve un marcador.
+  private async accessLine(jid: string, user: string, force: boolean): Promise<{ plain: string; secret: string | null } | null> {
+    const [account] = await this.db.select({ accessUrlSealed: webgunAccounts.accessUrlSealed, accessSentAt: webgunAccounts.accessSentAt })
+      .from(webgunAccounts).where(eq(webgunAccounts.contactJid, jid)).limit(1)
+    if (!force && !accessLinkDue(account?.accessSentAt, new Date())) return null
+    await this.db.update(webgunAccounts).set({ accessSentAt: new Date() }).where(eq(webgunAccounts.contactJid, jid))
+    let url: string | null = null
+    if (account?.accessUrlSealed && this.config.webgunMessageKey) {
+      try { url = unseal(account.accessUrlSealed, this.config.webgunMessageKey) } catch { url = null }
+    }
+    if (url) return { plain: 'Para entrar a jugar usa tu enlace de acceso: [enlace de acceso]',
+      secret: `Para entrar a jugar usa tu enlace de acceso: ${url}` }
+    return { plain: `Para entrar a jugar ve a ${this.config.webgunAccessOrigin} con tu usuario ${user}.`, secret: null }
+  }
+
+  private async queueWithAccess(key: string, jid: string, body: string, access: { plain: string; secret: string | null } | null) {
+    if (!access) return this.queue(key, jid, body)
+    if (!access.secret || !this.config.webgunMessageKey) return this.queue(key, jid, `${body}\n${access.plain}`)
+    try {
+      await this.db.insert(outgoingMessages).values({ dedupeKey: key, recipientJid: jid, body: `${body}\n${access.plain}`.slice(0, 4000),
+        encryptedBody: seal(`${body}\n${access.secret}`, this.config.webgunMessageKey) })
     } catch (error) { if (!duplicate(error)) throw error }
   }
 
@@ -331,7 +373,7 @@ export class FlowService {
         : unsafe === 'negated' ? `Entendido. No iniciaré esa operación.${pendingNote}`
         : unsafe === 'problem' ? `Lamento el inconveniente. Revisemos primero lo ocurrido; no inicié otra operación.${pendingNote}${/\b(?:ahora|luego|despues)\b.{0,30}\b(?:quiero|quisiera)\b.{0,15}\b(?:retir|cobr)/i.test(incomingText) ? ' Cuando aclaremos el saldo, podrás escribirme «quiero retirar» y lo verificaré antes de continuar.' : ' Cuéntame qué pasó y, si corresponde, envíame el comprobante para revisarlo.'}`
           : unsafe === 'possibility' ? /\b(?:m[ií]nimo|minimo)\b/i.test(incomingText)
-            ? `El retiro mínimo es $10.001. Si quieres solicitar uno ahora, escribe «quiero retirar» y revisaré tu saldo.${pendingNote}`
+            ? `El primer retiro es desde ${money(FIRST_WITHDRAWAL_MINIMUM)}; los siguientes pueden ser de cualquier monto que permita tu saldo. Si quieres solicitar uno ahora, escribe «quiero retirar» y revisaré tu saldo.${pendingNote}`
             : `Puedo orientarte. Si quieres iniciar la operación ahora, escribe «quiero retirar» o «quiero recargar».${pendingNote}`
             : unsafe === 'third_party' || unsafe === 'past' ? `Entiendo. Si quieres iniciar una operación nueva para tu propia cuenta, escribe «quiero retirar» o «quiero recargar».${pendingNote}`
               : unsafe === 'not_explicit' ? `¿Quieres iniciar una operación ahora? Escríbeme «quiero retirar» o «quiero recargar» para confirmarlo.${pendingNote}`
@@ -341,7 +383,7 @@ export class FlowService {
           ? 'Primero aclaremos lo ocurrido; después escribe «quiero retirar» para verificar tu saldo.'
           : 'Cuéntame qué pasó y, si corresponde, envíame el comprobante para revisarlo.'
         : unsafe === 'possibility' && /\b(?:m[ií]nimo|minimo)\b/i.test(incomingText)
-          ? 'El mínimo de retiro es $10.001; escribe «quiero retirar» si deseas iniciarlo ahora.'
+          ? `El primer retiro es desde ${money(FIRST_WITHDRAWAL_MINIMUM)}; escribe «quiero retirar» si deseas iniciarlo ahora.`
           : unsafe === 'future' || unsafe === 'conditional'
             ? 'No programaré la operación. Escríbeme cuando quieras iniciarla ahora.'
             : unsafe === 'negated' ? 'No iniciaré esa operación. Escríbeme si necesitas otra cosa.'
@@ -428,9 +470,9 @@ export class FlowService {
           .where(and(eq(pendingRechargeProofs.contactJid, message.senderJid), eq(pendingRechargeProofs.sourceMessageId, cached.sourceMessageId)))
         if (!hasProof) return
       }
-      if (!validAmount(amount)) {
+      if (!validAmount(amount) && !hasProof) {
         await this.queue(`client:recharge-amount:${message.id}`, message.senderJid,
-          `Para seguir con la recarga ${active.code}, dime cuánto transferiste en pesos; puedes escribir «14 mil» o «14.000».${hasProof ? ' Ya recibí tu comprobante, no necesitas enviarlo otra vez.' : ' Luego envíame el comprobante.'}`)
+          `Para seguir con la recarga ${active.code}, envíame una foto o archivo del comprobante. Si quieres, indica también el monto, por ejemplo «14 mil».`)
         return
       }
       if (!hasProof) {
@@ -442,9 +484,11 @@ export class FlowService {
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
       if (ready[0].affectedRows === 1 && active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
         await this.adminJid(active.assignedAdminId),
-        `MONTO ACLARADO · ${active.code}\nLa recarga ahora es por ${money(amount)}. Verifica el comprobante y responde a ESTE aviso para aprobar o rechazar.`, active.id)
+        validAmount(amount)
+          ? `MONTO ACLARADO · ${active.code}\nEl cliente indica ${money(amount)}. Responde a ESTE aviso con «sí» o «sí MONTO» para aprobar, o «rechazo: motivo».`
+          : `RECARGA SIN MONTO · ${active.code}\nEl cliente no indicó monto. Responde a ESTE aviso con «sí MONTO» (por ejemplo «sí 15000») o «rechazo: motivo».`, active.id)
       await this.queue(`client:proof-ok:${active.id}:${message.id}`, message.senderJid,
-        `Gracias, recibí el comprobante de la recarga ${active.code} por ${money(amount)}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en tu cuenta.' : ' Esta fase es una simulación.'}`)
+        `Gracias, recibí el comprobante de la recarga ${active.code}${validAmount(amount) ? ` por ${money(amount)}` : ''}. El administrador la revisará.${this.rechargeIsLive(message.senderJid) ? ' Te avisaré cuando el saldo esté cargado en tu cuenta.' : ' Esta fase es una simulación.'}`)
       return
     }
     if (active?.status === 'collecting' && active.kind === 'withdrawal') {
@@ -569,7 +613,12 @@ export class FlowService {
     }
 
     if (active) {
-      await this.queue(`client:pending:${message.id}`, message.senderJid, pendingStatusMessage(active))
+      const wantsAccess = !message.mediaData && !amountsIn(incomingText).length &&
+        (greetingOnly(incomingText) || asksForAccess(incomingText) || mentionsPlaying(incomingText))
+      const [linked] = wantsAccess ? await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1) : []
+      const access = linked ? await this.accessLine(message.senderJid, linked.user, !greetingOnly(incomingText)) : null
+      await this.queueWithAccess(`client:pending:${message.id}`, message.senderJid, pendingStatusMessage(active), access)
       return
     }
     const text = (message.text ?? '').trim()
@@ -577,12 +626,22 @@ export class FlowService {
       const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       const canRegister = this.registrationIsLive(message.senderJid) || this.config.whatsappMode === 'mock'
-      await this.queue(`client:${linked ? 'welcome-linked' : canRegister ? 'welcome-new' : 'welcome-unavailable'}:${message.id}`,
+      const access = linked ? await this.accessLine(message.senderJid, linked.user, false) : null
+      await this.queueWithAccess(`client:${linked ? 'welcome-linked' : canRegister ? 'welcome-new' : 'welcome-unavailable'}:${message.id}`,
         message.senderJid, linked
           ? `¡Hola de nuevo! 👋 Qué bueno verte en Entretenimiento El Refugio. Tu usuario es ${linked.user}. ¿Te ayudo con una recarga, un retiro o alguna consulta?`
           : canRegister ? '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. ¿Te gustaría crear tu cuenta para empezar a jugar?'
-            : '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. En este momento no estamos creando cuentas por WhatsApp; escríbenos más adelante y con gusto te ayudamos.')
+            : '¡Hola! 👋 Bienvenido a Entretenimiento El Refugio. En este momento no estamos creando cuentas por WhatsApp; escríbenos más adelante y con gusto te ayudamos.', access)
       return
+    }
+    if (asksForAccess(text) && !message.mediaData && !amountsIn(text).length) {
+      const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
+      if (linked) {
+        await this.queueWithAccess(`client:access:${message.id}`, message.senderJid, `Tu usuario es ${linked.user}.`,
+          await this.accessLine(message.senderJid, linked.user, true))
+        return
+      }
     }
     let acceptedInvite = false
     if (acceptsInvitation(text) && !message.mediaData) {
@@ -625,6 +684,12 @@ export class FlowService {
     if (proof && intent.kind === 'other' && soundsLikeRechargeCorrection(text) && validAmount(latestRechargeAmount(text))) {
       intent = { kind: 'recharge', amount: latestRechargeAmount(text) }
     }
+    if (intent.kind === 'other' && message.mediaData) {
+      const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
+      // Una foto de un cliente con cuenta inicia una recarga: el admin la revisa y define el monto.
+      if (linked) intent = { kind: 'recharge', amount: null }
+    }
     if (intent.kind === 'other') {
       if (message.mediaData) {
         const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
@@ -653,9 +718,10 @@ export class FlowService {
         return
       }
       if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null) {
+        const minimum = await this.withdrawalMinimumFor(message.senderJid)
         await this.queue(`client:balance-repeat:${message.id}`, message.senderJid,
-          balanceQuery.balance < MIN_WITHDRAWAL ? await this.lowBalanceReply(balanceQuery)
-            : `Tu saldo consultado fue ${money(balanceQuery.balance)}. ¿Cuánto quieres retirar? El mínimo es $10.001.`)
+          balanceQuery.balance < minimum ? await this.lowBalanceReply(balanceQuery, minimum)
+            : `${balanceReadyMessage(balanceQuery.balance)}${minimumNote(minimum)}`)
         return
       }
       if (proof) {
@@ -670,8 +736,9 @@ export class FlowService {
       const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, message.senderJid)).limit(1)
       if (linked) {
-        await this.queue(`client:linked:${message.id}`, message.senderJid,
-          `¡Hola de nuevo! 👋 Ya tienes tu cuenta en Entretenimiento El Refugio. Tu usuario es ${linked.user}. Si quieres seguir jugando, puedo ayudarte a recargar o solicitar un retiro.`)
+        await this.queueWithAccess(`client:linked:${message.id}`, message.senderJid,
+          `¡Hola de nuevo! 👋 Ya tienes tu cuenta en Entretenimiento El Refugio. Tu usuario es ${linked.user}. Si quieres seguir jugando, puedo ayudarte a recargar o solicitar un retiro.`,
+          await this.accessLine(message.senderJid, linked.user, true))
         return
       }
     }
@@ -693,7 +760,7 @@ export class FlowService {
           'Todavía no veo una cuenta de Entretenimiento El Refugio asociada a este WhatsApp. ¿Te gustaría crear una para empezar?')
         return
       }
-      if (!await this.transferInstructions()) {
+      if (!message.mediaData && !proof && !await this.transferInstructions()) {
         await this.queue(`client:recharge-unavailable:${message.id}`, message.senderJid,
           'Los datos de transferencia para recargas todavía no están disponibles. Inténtalo más tarde o consulta al administrador.')
         return
@@ -714,23 +781,26 @@ export class FlowService {
           'Todavía no veo una cuenta de Entretenimiento El Refugio asociada a este WhatsApp. ¿Te gustaría crear una para empezar?')
         return
       }
-      const amount = rechargeAmount(text)
+      const amount = withdrawalAmount(text)
+      const minimum = await this.withdrawalMinimumFor(message.senderJid)
       if (amount === null) {
         if (balanceFresh && (balanceQuery.status === 'pending' || balanceQuery.status === 'checking')) {
           await this.queue(`client:balance-wait:${message.id}`, message.senderJid,
             'Todavía estoy consultando tu saldo. Te escribiré apenas tenga el dato. ✨')
         } else if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null) {
           await this.queue(`client:balance-repeat:${message.id}`, message.senderJid,
-            balanceQuery.balance < MIN_WITHDRAWAL ? await this.lowBalanceReply(balanceQuery)
-              : `Tu saldo consultado fue ${money(balanceQuery.balance)}. ¿Cuánto quieres retirar? El mínimo es $10.001.`)
+            balanceQuery.balance < minimum ? await this.lowBalanceReply(balanceQuery, minimum)
+              : `${balanceReadyMessage(balanceQuery.balance)}${minimumNote(minimum)}`)
         } else await this.startBalanceQuery(message.senderJid, linked.user, message.id)
         return
       }
-      if (!allowedWithdrawalAmount(amount)) {
+      if (!allowedWithdrawalAmount(amount, minimum)) {
         await this.queue(`client:min:${message.id}`, message.senderJid,
-          await this.agent.blockedReply({ reason: 'minimum_withdrawal', minimumWithdrawal: MIN_WITHDRAWAL,
-            nextAction: 'El retiro parte desde $10.001. Dime un monto desde ese valor y revisaré si tu saldo alcanza.' },
-          'El retiro debe ser desde $10.001. Dime un monto válido y te ayudo a continuar.'))
+          await this.agent.blockedReply({ reason: 'minimum_withdrawal', minimumWithdrawal: minimum,
+            nextAction: amount >= minimum ? 'Ese monto supera el máximo permitido. Dime un monto menor y revisaré si tu saldo alcanza.'
+              : `Tu primer retiro debe ser de al menos ${money(minimum)}. Dime un monto desde ese valor y revisaré si tu saldo alcanza.` },
+          amount >= minimum ? 'Ese monto supera el máximo permitido. Dime un monto menor y te ayudo a continuar.'
+            : `Tu primer retiro debe ser de al menos ${money(minimum)}. Dime un monto válido y te ayudo a continuar.`))
         return
       }
       if (balanceFresh && (balanceQuery.status === 'pending' || balanceQuery.status === 'checking')) {
@@ -740,7 +810,7 @@ export class FlowService {
       }
       if (balanceFresh && balanceQuery.status === 'ready' && balanceQuery.balance !== null && amount > balanceQuery.balance) {
         await this.queue(`client:balance-insufficient:${message.id}`, message.senderJid,
-          await this.lowBalanceReply(balanceQuery, amount))
+          await this.lowBalanceReply(balanceQuery, minimum, amount))
         return
       }
       const id = randomUUID(), requestCode = code()
@@ -788,14 +858,14 @@ export class FlowService {
       if (proof && proofReceived && !message.mediaData) await this.db.delete(pendingRechargeProofs)
         .where(and(eq(pendingRechargeProofs.contactJid, message.senderJid), eq(pendingRechargeProofs.sourceMessageId, proof.sourceMessageId)))
       if (proofMessage && !proofReceived) return
-      if (proofReceived && validAmount(amount)) {
+      if (proofReceived) {
         await this.db.update(requests).set({ status: 'awaiting_approval',
           nextReminderAt: new Date(Date.now() + REMINDER_MS), updatedAt: new Date() })
           .where(and(eq(requests.id, id), eq(requests.status, 'collecting')))
       }
       await this.queue(`client:new:${id}`, message.senderJid,
         proofReceived
-          ? `Recarga ${requestCode}: recibí tu comprobante.${validAmount(amount) ? ` Monto informado: ${money(amount)}. Quedó pendiente de revisión del administrador.` : ' Dime el monto en pesos, por ejemplo «14 mil» o «14.000»; ya guardé la foto.'}${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`
+          ? `Recibí tu comprobante para la recarga ${requestCode}${validAmount(amount) ? ` por ${money(amount)}` : ''}. El administrador la revisará y te avisaré cuando esté cargada.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`
           : `Recarga ${requestCode}. Datos para transferir:\n${instructions}\n${validAmount(amount) ? `Monto informado: ${money(amount)}.` : 'Indícame el monto en pesos; por ejemplo «14 mil» o «14.000».'} Envíame una foto o archivo del comprobante; el administrador revisará la operación.${this.rechargeIsLive(message.senderJid) ? '' : ' Esta fase es una simulación.'}`)
     } else {
       await this.queue(`client:new:${id}`, message.senderJid, `Para el retiro ${requestCode} por ${money(amount)}, escribe tus datos de cuenta de destino en un solo mensaje. Esta fase es una simulación.`)
@@ -948,18 +1018,22 @@ export class FlowService {
         .where(and(eq(outgoingMessages.requestId, target.id), eq(outgoingMessages.recipientJid, message.senderJid),
           like(outgoingMessages.dedupeKey, `admin:recharge-update:${target.id}:%`)))
         .orderBy(desc(outgoingMessages.id)).limit(1)
-      if (!updatedRechargeDecisionAllowed(latestUpdate, message.quotedMessageId,
-        intent.decision, intent.amount, target.requestedAmount)) {
+      if (!updatedRechargeDecisionAllowed(latestUpdate, message.quotedMessageId, intent.decision, intent.amount)) {
         await this.queue(`admin:stale-recharge:${message.id}`, message.senderJid,
           `${target.code}: el cliente corrigió el monto a ${money(target.requestedAmount)}. Responde al último aviso de corrección o escribe «aprobar con ${target.requestedAmount} ${target.code}».`)
         return
       }
     }
     const amount = intent.amount ?? target.requestedAmount
-    if (intent.decision === 'approve' && (!validAmount(amount) || target.kind !== 'registration' && amount !== target.requestedAmount ||
+    if (intent.decision === 'approve' && target.kind === 'recharge' && !validAmount(amount)) {
+      await this.queue(`admin:amount-missing:${message.id}`, message.senderJid,
+        `${target.code}: indica el monto a cargar, por ejemplo «sí 15000».`)
+      return
+    }
+    if (intent.decision === 'approve' && (!validAmount(amount) || target.kind === 'withdrawal' && amount !== target.requestedAmount ||
         target.kind === 'recharge' && (!target.hasProof || amount > 99_999_999) ||
         target.kind === 'withdrawal' && !allowedWithdrawalAmount(amount))) {
-      await this.queue(`admin:amount:${message.id}`, message.senderJid, `No puedo aprobar ${target.code}: el monto debe coincidir con la solicitud y la recarga debe tener comprobante.`)
+      await this.queue(`admin:amount:${message.id}`, message.senderJid, `No puedo aprobar ${target.code}: el monto no es válido o la recarga no tiene comprobante.`)
       return
     }
     const nextStatus = intent.decision === 'approve' ? 'approved' : 'rejected'
@@ -1082,7 +1156,7 @@ export class FlowService {
         ? await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1) : []
       await this.queue(`admin:request:${request.id}:${jid}`, jid,
-        `${live ? `${request.kind === 'registration' ? 'REGISTRO' : 'RECARGA'} WEBGUN` : 'SIMULACIÓN'} · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\n${account ? `Usuario WebGun: ${account.user}\n` : ''}Monto propuesto: ${money(request.requestedAmount)}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje. Verifica la transferencia antes de aprobar.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. Puedes decir «sí», cambiar el monto o rechazar con motivo.`, request.id)
+        `${live ? `${request.kind === 'registration' ? 'REGISTRO' : 'RECARGA'} WEBGUN` : 'SIMULACIÓN'} · Solicitud ${request.code}\nTipo: ${label(request.kind)}\nCliente: ${request.contactJid}\n${account ? `Usuario WebGun: ${account.user}\n` : ''}${request.kind === 'recharge' && request.requestedAmount === null ? 'Monto: el cliente no lo indicó' : `Monto propuesto: ${money(request.requestedAmount)}`}\n${request.kind === 'recharge' ? 'Comprobante adjunto en otro mensaje.' : `Datos: ${(request.summary ?? '').slice(0, 500)}`}\nResponde a este mensaje o incluye ${request.code}. ${request.kind === 'recharge' ? 'Para aprobar escribe «sí MONTO» (por ejemplo «sí 15000»)' : 'Puedes decir «sí» o cambiar el monto'}; para rechazar, «rechazo: motivo».`, request.id)
       if (request.kind === 'recharge' && request.hasProof) {
         await this.db.update(outgoingMessages).set({ recipientJid: jid }).where(eq(outgoingMessages.dedupeKey, `proof:${request.id}`))
         await this.db.update(outgoingMessages).set({ recipientJid: jid }).where(and(eq(outgoingMessages.requestId, request.id),

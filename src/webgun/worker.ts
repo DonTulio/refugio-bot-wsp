@@ -3,7 +3,8 @@ import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, balanceQueries, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { seal } from '../security/sealed.js'
-import { allowedWithdrawalAmount } from '../flow/withdrawal.js'
+import { allowedWithdrawalAmount, withdrawalMinimum } from '../flow/withdrawal.js'
+import { hasDebitedWithdrawal } from '../flow/withdrawal-history.js'
 import { createWebgunAccount, readWebgunBalance, rechargeWebgunAccount, withdrawWebgunFunds, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
 import { operationAllowed } from './scope.js'
 
@@ -74,14 +75,17 @@ export class WebgunWorker {
         .where(eq(webgunAccounts.contactJid, query.contactJid)).limit(1)
       if (account?.user !== query.webgunUser) throw new Error('BALANCE_QUERY_ACCOUNT_CHANGED')
       const balance = await readWebgunBalance(this.credentials, query.webgunUser)
+      const minimum = withdrawalMinimum(await hasDebitedWithdrawal(this.db, query.contactJid))
+      const shown = `$${balance.toLocaleString('es-CL')}`
+      const firstNote = minimum > 1 ? `Tu primer retiro debe ser de al menos $${minimum.toLocaleString('es-CL')}` : ''
       await this.db.transaction(async tx => {
         const updated = await tx.update(balanceQueries).set({ status: 'ready', balance, leaseUntil: null, updatedAt: new Date() })
           .where(and(eq(balanceQueries.contactJid, query.contactJid), eq(balanceQueries.queryId, query.queryId), eq(balanceQueries.status, 'checking')))
         if (updated[0].affectedRows !== 1) return
         await tx.insert(outgoingMessages).values({ dedupeKey: `client:balance:${query.queryId}`, recipientJid: query.contactJid,
-          body: balance >= 10_001
-            ? `Tu saldo consultado ahora es $${balance.toLocaleString('es-CL')}. ¿Cuánto te gustaría retirar? El mínimo es $10.001. Volveremos a verificar el saldo antes de descontar.`
-            : `Tu saldo consultado ahora es $${balance.toLocaleString('es-CL')}. Para retirar necesitas al menos $10.001; puedes volver a consultar después de tener saldo suficiente.` })
+          body: balance >= minimum
+            ? `Tu saldo consultado ahora es ${shown}. ¿Cuánto te gustaría retirar?${firstNote ? ` ${firstNote}.` : ''} Volveremos a verificar el saldo antes de descontar.`
+            : `Tu saldo consultado ahora es ${shown}. ${firstNote || 'No tienes saldo para retirar'}; puedes volver a consultar después de tener saldo suficiente.` })
       })
     } catch {
       await this.db.transaction(async tx => {
@@ -105,7 +109,8 @@ export class WebgunWorker {
       const requestUpdated = await tx.update(requests).set({ status: 'completed', updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud Webgun cambió durante la creación')
-      await tx.insert(webgunAccounts).values({ contactJid: request.contactJid, webgunUser: result.user, requestId: request.id })
+      await tx.insert(webgunAccounts).values({ contactJid: request.contactJid, webgunUser: result.user, requestId: request.id,
+        accessUrlSealed: seal(result.accessUrl, this.config.webgunMessageKey!) })
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-created:${request.id}`, requestId: request.id,
         recipientJid: request.contactJid, body: '[Credenciales de acceso pendientes de entrega]',
         encryptedBody: seal(message, this.config.webgunMessageKey!) })
@@ -172,11 +177,13 @@ export class WebgunWorker {
 
   private async process(job: Job): Promise<void> {
     const [request] = await this.db.select().from(requests).where(eq(requests.id, job.requestId)).limit(1)
+    const minimum = request?.kind === 'withdrawal'
+      ? withdrawalMinimum(await hasDebitedWithdrawal(this.db, request.contactJid, request.id)) : 0
     if (!request || request.status !== 'processing' || !request.approvedAmount || request.approvedAmount <= 0 ||
         (request.kind === 'registration' && !operationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, request.contactJid)) ||
         (request.kind === 'recharge' && (!request.hasProof || request.approvedAmount > 99_999_999 ||
           !operationAllowed(this.config.webgunRechargeMode, this.config.webgunRechargeAllowlist, request.contactJid))) ||
-        (request.kind === 'withdrawal' && (!request.clientConfirmedAt || !request.summary || !allowedWithdrawalAmount(request.approvedAmount) ||
+        (request.kind === 'withdrawal' && (!request.clientConfirmedAt || !request.summary || !allowedWithdrawalAmount(request.approvedAmount, minimum) ||
           !operationAllowed(this.config.webgunWithdrawalMode, this.config.webgunWithdrawalAllowlist, request.contactJid)))) {
       await this.markReview(job.requestId, 'REQUEST_INVALID')
       return

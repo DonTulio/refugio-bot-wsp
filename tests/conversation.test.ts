@@ -46,3 +46,15 @@ test('only a bare greeting invites registration; an explicit wish to play procee
   assert.equal(acceptsInvitation('Sí'), true)
   assert.equal(acceptsInvitation('sí, quiero retirar'), false)
 })
+
+test('access requests are recognized and the greeting resend waits a few hours', async () => {
+  const { accessLinkDue, asksForAccess, ACCESS_RESEND_MS } = await import('../src/flow/conversation.js')
+  for (const text of ['pásame el link', '¿Cómo entro?', 'no puedo ingresar', 'mándame el enlace', 'necesito el acceso']) {
+    assert.equal(asksForAccess(text), true, text)
+  }
+  for (const text of ['hola', 'quiero recargar', 'quiero retirar 10.000']) assert.equal(asksForAccess(text), false, text)
+  const now = new Date()
+  assert.equal(accessLinkDue(null, now), true)
+  assert.equal(accessLinkDue(new Date(now.getTime() - 60_000), now), false)
+  assert.equal(accessLinkDue(new Date(now.getTime() - ACCESS_RESEND_MS), now), true)
+})

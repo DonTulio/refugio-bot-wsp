@@ -30,11 +30,13 @@ export function soundsLikeAmountReply(text: string): boolean {
     /^(?:quiero |deseo )?(?:retirar|sacar|cobrar)\b.*$/i.test(value)
 }
 
+// Si el cliente cambió el monto después del aviso, el admin debe responder al último aviso
+// o aprobar escribiendo él mismo el monto (en la recarga manda el monto del admin).
 export function updatedRechargeDecisionAllowed(update: { status: string; remoteMessageId: string | null } | undefined,
-  quotedMessageId: string | null, decision: 'approve' | 'reject', replyAmount: number | null, currentAmount: number | null): boolean {
+  quotedMessageId: string | null, decision: 'approve' | 'reject', replyAmount: number | null): boolean {
   if (!update) return true
   const repliedToLatest = update.status === 'sent' && !!update.remoteMessageId && quotedMessageId === update.remoteMessageId
-  return repliedToLatest || (decision === 'approve' && replyAmount !== null && replyAmount === currentAmount)
+  return repliedToLatest || (decision === 'approve' && replyAmount !== null)
 }
 
 export function correctedProofDecisionAllowed(update: { status: string; remoteMessageId: string | null } | undefined,

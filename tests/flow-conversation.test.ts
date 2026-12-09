@@ -3,11 +3,13 @@ import { test } from 'node:test'
 import { admins, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, withdrawalLocks } from '../src/db/schema.js'
 import { FlowService } from '../src/flow/service.js'
 import { correctedProofDecisionAllowed } from '../src/flow/amount.js'
+import { seal, unseal } from '../src/security/sealed.js'
 import type { AppConfig } from '../src/config.js'
 import type { Database } from '../src/db/client.js'
 import type { Incoming } from '../src/flow/conversation.js'
 
 const jid = '56912345678@s.whatsapp.net'
+const messageKey = 'clave-de-prueba-para-enlaces-de-acceso-0001'
 
 function fixture(linked = true) {
   const state = {
@@ -16,6 +18,7 @@ function fixture(linked = true) {
     outgoing: [] as Array<Record<string, any>>,
     proofs: [] as Array<Record<string, any>>,
     locks: [] as Array<Record<string, any>>,
+    accounts: (linked ? [{ webgunUser: 'Zuca', user: 'Zuca' }] : []) as Array<Record<string, any>>,
   }
   function rows(table: unknown): Array<Record<string, any>> {
     if (table === requests) return state.requests
@@ -24,7 +27,7 @@ function fixture(linked = true) {
     if (table === pendingRechargeProofs) return state.proofs
     if (table === withdrawalLocks) return state.locks
     if (table === admins) return [{ id: 'admin-1', jid: '56911111111@s.whatsapp.net', whatsappJid: '56911111111@s.whatsapp.net' }]
-    if (table === webgunAccounts) return linked ? [{ webgunUser: 'Zuca' }] : []
+    if (table === webgunAccounts) return state.accounts
     if (table === transferSettings) return [{ instructions: 'Banco de prueba' }]
     if (table === incomingMessages || table === contacts) return []
     throw new Error('Tabla no simulada')
@@ -61,7 +64,8 @@ function fixture(linked = true) {
   }
   const config = { whatsappMode: 'mock', webgunRegistrationMode: 'off', webgunRechargeMode: 'off',
     webgunWithdrawalMode: 'off', webgunRegistrationAllowlist: [], webgunRechargeAllowlist: [],
-    webgunWithdrawalAllowlist: [], openaiApiKey: undefined } as unknown as AppConfig
+    webgunWithdrawalAllowlist: [], openaiApiKey: undefined, webgunAccessOrigin: 'https://refugionline.com',
+    webgunMessageKey: messageKey } as unknown as AppConfig
   const flow = new FlowService(config, db as unknown as Database)
   let nextId = 1
   async function send(text: string, mediaData: string | null = null, mediaMime: string | null = null) {
@@ -73,7 +77,7 @@ function fixture(linked = true) {
     await (flow as any).receiveClient(message)
     return state.outgoing.slice(before).map(row => row.body as string)
   }
-  return { state, send }
+  return { state, send, flow }
 }
 
 test('QA: negated and future deposits never create a recharge', async () => {
@@ -103,7 +107,7 @@ test('QA sequence handles insufficient balance, ambiguous claims and an unfinish
   assert.match((await send('Quiero cobrar')).join(' '), /verificar tu saldo/i)
   assert.equal(state.balances[0].status, 'pending')
   Object.assign(state.balances[0], { status: 'ready', balance: 5000 }) // Webgun result simulated in memory.
-  assert.match((await send('Ok')).join(' '), /\$5\.000.*\$10\.001/)
+  assert.match((await send('Ok')).join(' '), /\$5\.000.*primer retiro.*\$10\.000/)
   assert.doesNotMatch(state.outgoing.at(-1)!.body, /¿Cuánto quieres retirar/)
   assert.match((await send('Quiero cobrar un cheque')).join(' '), /te refieres a retirar fondos/i)
   assert.match((await send('Tengo 11.900')).join(' '), /saldo nuevo o el monto/i)
@@ -111,7 +115,7 @@ test('QA sequence handles insufficient balance, ambiguous claims and an unfinish
   assert.match((await send('Es mi saldo')).join(' '), /verificar tu saldo/i)
   assert.equal(state.balances[0].status, 'pending')
   Object.assign(state.balances[0], { status: 'ready', balance: 5000 })
-  assert.match((await send('Quiero retirar 11.900')).join(' '), /\$5\.000.*\$10\.001/)
+  assert.match((await send('Quiero retirar 11.900')).join(' '), /\$5\.000.*primer retiro.*\$10\.000/)
   assert.equal(state.requests.length, 0)
 
   assert.match((await send('Quiero cargar')).join(' '), /Recarga R/)
@@ -196,18 +200,17 @@ test('a collecting withdrawal accepts only structured bank details', async () =>
   assert.equal(state.requests[0].status, 'awaiting_client_confirmation')
 })
 
-test('photo first and corrected amount remain attached to the same recharge under review', async () => {
+test('photo first opens a recharge for the administrator and a later amount stays attached', async () => {
   const { state, send } = fixture()
-  assert.match((await send('Te mando el comprobante', 'encoded-proof', 'image/jpeg')).join(' '), /Guardé tu comprobante/i)
-  assert.equal(state.proofs.length, 1)
-  await send('Quiero cargar')
+  assert.match((await send('Te mando el comprobante', 'encoded-proof', 'image/jpeg')).join(' '), /Recibí tu comprobante para la recarga R/i)
   const recharge = state.requests[0]
-  assert.equal(recharge.hasProof, 1)
-  assert.equal(state.proofs.length, 0)
-  await send('14 mil')
+  assert.equal(recharge.kind, 'recharge')
   assert.equal(recharge.status, 'awaiting_approval')
-  assert.equal(recharge.requestedAmount, 14_000)
+  assert.equal(recharge.hasProof, 1)
+  assert.equal(recharge.requestedAmount, null)
   recharge.assignedAdminId = 'admin-1'
+  await send('14 mil')
+  assert.equal(recharge.requestedAmount, 14_000)
   assert.match((await send('Perdón, eran 12 mil')).join(' '), /\$12\.000/)
   assert.equal(recharge.requestedAmount, 12_000)
   assert.match(state.outgoing.at(-2)!.body, /MONTO CORREGIDO.*\$12\.000/s)
@@ -224,7 +227,7 @@ test('future, conditional, capability and third-party messages do not create req
     ['El lunes quiero retirar 17 mil', /no programar[eé]|cuando sea el momento/i],
     ['Si me llega la transferencia, quiero recargar 10 mil', /cuando sea el momento/i],
     ['Puedo retirar 12 mil', /si quieres iniciar/i],
-    ['Cuánto es el mínimo para retirar', /\$10\.001/i],
+    ['Cuánto es el mínimo para retirar', /primer retiro es desde \$10\.000/i],
     ['Mi hermano quiere retirar 12 mil', /tu propia cuenta/i],
     ['Ayer retiré 12 mil', /tu propia cuenta/i],
     ['nu quiero retirar', /No iniciar[eé] esa operaci[oó]n/i],
@@ -303,12 +306,33 @@ test('an image during withdrawal collection is acknowledged without changing the
   assert.equal(state.requests[0].status, 'collecting')
 })
 
-test('a second cached photo is explicitly treated as the latest before opening a recharge', async () => {
+test('a photo without text from a linked customer goes to the administrator without an amount', async () => {
   const { state, send } = fixture()
-  await send('Te mando el comprobante', 'first', 'image/jpeg')
-  assert.match((await send('Te mando el comprobante', 'second', 'image/jpeg')).join(' '), /reemplazó la foto anterior/i)
-  assert.equal(state.proofs.length, 1)
-  assert.equal(state.proofs[0].mediaData, 'second')
+  const reply = (await send('', 'first', 'image/jpeg')).join(' ')
+  assert.match(reply, /Recibí tu comprobante para la recarga R[0-9A-F]{8}\. El administrador la revisará/)
+  assert.doesNotMatch(reply, /monto|cu[aá]nto/i)
+  assert.equal(state.requests.length, 1)
+  assert.equal(state.requests[0].status, 'awaiting_approval')
+  assert.ok(state.outgoing.some(row => row.dedupeKey === `proof:${state.requests[0].id}` && row.mediaData === 'first'))
+  assert.match((await send('', 'second', 'image/jpeg')).join(' '), /nueva imagen/i)
+  assert.equal(state.requests.length, 1)
+})
+
+test('a photo from a number without an account offers registration instead of a recharge', async () => {
+  const { state, send } = fixture(false)
+  assert.match((await send('', 'photo', 'image/jpeg')).join(' '), /no veo una cuenta asociada/i)
+  assert.equal(state.requests.length, 0)
+})
+
+test('a recharge requested by text moves to the administrator once the photo arrives, even without an amount', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('Quiero recargar')).join(' '), /Datos para transferir/)
+  const recharge = state.requests[0]
+  assert.match((await send('ya transferí')).join(' '), /envíame una foto o archivo del comprobante/i)
+  assert.equal(recharge.status, 'collecting')
+  assert.match((await send('', 'photo', 'image/jpeg')).join(' '), /recibí el comprobante de la recarga R[0-9A-F]{8}\. El administrador/i)
+  assert.equal(recharge.status, 'awaiting_approval')
+  assert.equal(recharge.requestedAmount, null)
 })
 
 test('injected instructions cannot switch an active recharge into a withdrawal', async () => {
@@ -372,4 +396,50 @@ test('a quoted amount cannot replace the direct amount of a new recharge', async
   await send('Quiero cargar 10.000\n> Mensaje reenviado: 90.000')
   assert.equal(state.requests.length, 1)
   assert.equal(state.requests[0].requestedAmount, 10_000)
+})
+
+test('the first withdrawal requires 10,000 and accepts exactly that amount', async () => {
+  const { state, send } = fixture()
+  assert.match((await send('Quiero retirar 9.999')).join(' '), /primer retiro debe ser de al menos \$10\.000/i)
+  assert.equal(state.requests.length, 0)
+  assert.match((await send('Quiero retirar 10.000')).join(' '), /datos completos de la cuenta bancaria/i)
+  assert.equal(state.requests[0].requestedAmount, 10_000)
+})
+
+test('after a debited withdrawal any amount is accepted, including small ones', async () => {
+  const { state, send, flow } = fixture()
+  ;(flow as any).withdrawalMinimumFor = async () => 1
+  const reply = (await send('Quiero retirar 500')).join(' ')
+  assert.match(reply, /datos completos de la cuenta bancaria/i)
+  assert.doesNotMatch(reply, /primer retiro/i)
+  assert.equal(state.requests[0].requestedAmount, 500)
+})
+
+test('a linked customer who greets gets the access line at most once every few hours', async () => {
+  const { send } = fixture()
+  const first = (await send('Hola')).join(' ')
+  assert.match(first, /Hola de nuevo.*Para entrar a jugar ve a https:\/\/refugionline\.com con tu usuario Zuca/s)
+  assert.doesNotMatch((await send('Hola')).join(' '), /Para entrar/)
+  assert.match((await send('pásame el link')).join(' '), /Tu usuario es Zuca\.\nPara entrar a jugar/)
+})
+
+test('a stored access link is resent encrypted and the panel only sees a placeholder', async () => {
+  const { state, send } = fixture()
+  state.accounts[0].accessUrlSealed = seal('https://refugionline.com/auth/abc123', messageKey)
+  const [body] = await send('Quiero jugar')
+  assert.match(body, /Ya tienes tu cuenta.*\[enlace de acceso\]/s)
+  assert.doesNotMatch(body, /abc123/)
+  const row = state.outgoing.at(-1)!
+  assert.match(unseal(row.encryptedBody, messageKey), /usa tu enlace de acceso: https:\/\/refugionline\.com\/auth\/abc123/)
+})
+
+test('a customer with a pending request also gets the access line when asking to play', async () => {
+  const { state, send } = fixture()
+  state.requests.push({ id: 'r1', code: 'R0000AAAA', contactJid: jid, kind: 'registration', status: 'awaiting_approval', requestedAmount: 5000, hasProof: 0 })
+  assert.match((await send('Quiero entrar a jugar')).join(' '), /en revisión.*Para entrar a jugar/s)
+})
+
+test('a number without an account asking for the link gets no access line', async () => {
+  const { send } = fixture(false)
+  assert.doesNotMatch((await send('pásame el link')).join(' '), /Para entrar a jugar/)
 })

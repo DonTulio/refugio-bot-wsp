@@ -17,8 +17,10 @@ test('the latest clear recharge amount replaces an earlier message', () => {
 
 test('an old administrator notice cannot approve a corrected recharge with a bare yes', () => {
   const update = { status: 'sent', remoteMessageId: 'new-notice' }
-  assert.equal(updatedRechargeDecisionAllowed(update, 'old-notice', 'approve', null, 10_000), false)
-  assert.equal(updatedRechargeDecisionAllowed(update, 'new-notice', 'approve', null, 10_000), true)
-  assert.equal(updatedRechargeDecisionAllowed(update, null, 'approve', 10_000, 10_000), true)
-  assert.equal(updatedRechargeDecisionAllowed({ status: 'pending', remoteMessageId: null }, null, 'approve', null, 10_000), false)
+  assert.equal(updatedRechargeDecisionAllowed(update, 'old-notice', 'approve', null), false)
+  assert.equal(updatedRechargeDecisionAllowed(update, 'new-notice', 'approve', null), true)
+  // El monto escrito por el admin prevalece aunque el cliente lo haya cambiado después del aviso.
+  assert.equal(updatedRechargeDecisionAllowed(update, null, 'approve', 15_000), true)
+  assert.equal(updatedRechargeDecisionAllowed(update, 'old-notice', 'reject', null), false)
+  assert.equal(updatedRechargeDecisionAllowed({ status: 'pending', remoteMessageId: null }, null, 'approve', null), false)
 })

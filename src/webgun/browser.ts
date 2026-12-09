@@ -144,7 +144,7 @@ export async function withdrawWebgunFunds(settings: { url: string; username: str
   user: string, amount: number, beforeConfirm: () => Promise<void>): Promise<WithdrawalResult> {
   checkedLoginUrl(settings.url)
   if (!/^\d{6}$/.test(user)) throw new Error('WEBGUN_USER_INVALID')
-  if (!Number.isSafeInteger(amount) || amount < 10_001 || amount > 99_999_999) throw new Error('WEBGUN_AMOUNT_INVALID')
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 99_999_999) throw new Error('WEBGUN_AMOUNT_INVALID')
   const browser = await chromium.launch({ headless: true })
   try {
     const context = await browser.newContext({ acceptDownloads: false })
