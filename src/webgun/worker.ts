@@ -38,8 +38,8 @@ export class WebgunWorker {
         await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-review:${requestId}`,
           requestId, recipientJid: admin.jid,
           body: request.kind === 'withdrawal'
-            ? `${request.code}: resultado del descuento en WebGun sin confirmar (${errorCode}). Consulta manualmente el saldo y responde con el código «descuento confirmado» o «sin descuento». No reintentes el formulario.`
-            : `${request.code}: resultado de ${request.kind === 'recharge' ? 'recarga' : 'creación'} en WebGun sin confirmar (${errorCode}). Revisa manualmente antes de intentar otra vez.` })
+            ? `⚠️ ${request.code} · Descuento sin confirmar (${errorCode}). Revisa el saldo en WebGun y responde «descuento confirmado» o «sin descuento».`
+            : `⚠️ ${request.code} · ${request.kind === 'recharge' ? 'Recarga' : 'Creación de cuenta'} sin confirmar (${errorCode}). Revísala en WebGun antes de reintentar.` })
       }
     })
   }
@@ -119,7 +119,7 @@ export class WebgunWorker {
           .where(eq(admins.id, request.assignedAdminId)).limit(1)
         if (admin?.jid) await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-created:${request.id}`,
           requestId: request.id, recipientJid: admin.jid,
-          body: `${request.code}: cuenta Webgun ${result.user} creada con saldo inicial de $${result.amount.toLocaleString('es-CL')}.` })
+          body: `✅ ${request.code} · Cuenta ${result.user} creada con $${result.amount.toLocaleString('es-CL')}` })
       }
     })
   }
@@ -140,7 +140,7 @@ export class WebgunWorker {
           .where(eq(admins.id, request.assignedAdminId)).limit(1)
         if (admin?.jid) await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-recharged:${request.id}`,
           requestId: request.id, recipientJid: admin.jid,
-          body: `${request.code}: recarga de $${result.amount.toLocaleString('es-CL')} aplicada a WebGun ${result.user}. Saldo anterior mostrado: $${result.previousBalance.toLocaleString('es-CL')}.` })
+          body: `✅ ${request.code} · Recarga $${result.amount.toLocaleString('es-CL')} a ${result.user} (antes $${result.previousBalance.toLocaleString('es-CL')})` })
       }
     })
   }

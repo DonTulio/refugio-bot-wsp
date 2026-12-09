@@ -91,7 +91,7 @@ test('an injected administrator reply tied to a request remains undecided', asyn
   assert.equal(queued[0].dedupeKey, 'admin:clarify:28')
 })
 
-function rechargeAdminFixture(requestedAmount: number | null) {
+function rechargeAdminFixture(requestedAmount: number | null, rechargeMode = 'off') {
   const queued: Array<{ dedupeKey: string; body: string }> = []
   const target: Record<string, any> = { id: 'request-9', code: 'R0000ABCD', assignedAdminId: 'assigned-admin',
     contactJid: '56912345678@s.whatsapp.net', kind: 'recharge', status: 'awaiting_approval', requestedAmount, hasProof: 1 }
@@ -110,7 +110,8 @@ function rechargeAdminFixture(requestedAmount: number | null) {
     } }),
     transaction: (callback: (tx: unknown) => Promise<unknown>) => callback(db),
   }
-  const flow = new FlowService({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna' } as AppConfig, db as Database)
+  const flow = new FlowService({ openaiApiKey: undefined, openaiModel: 'gpt-6-luna', webgunRechargeMode: rechargeMode,
+    webgunRechargeAllowlist: [] } as unknown as AppConfig, db as Database)
   const decide = (id: number, text: string) => (flow as unknown as { receiveAdmin(message: Incoming, adminId: string): Promise<void> })
     .receiveAdmin({ id, senderJid: '56939273559@s.whatsapp.net', text, quotedMessageId: null, mediaData: null } as Incoming, 'assigned-admin')
   return { queued, target, decide }
@@ -132,4 +133,21 @@ test('the administrator amount prevails over the amount the customer reported', 
   await decide(32, 'aprobado 15.000 R0000ABCD')
   assert.equal(target.status, 'approved')
   assert.equal(target.approvedAmount, 15_000)
+})
+
+test('a real approval sends no start notice to the administrator: only the later result', async () => {
+  const { queued, target, decide } = rechargeAdminFixture(15_000, 'live')
+  await decide(40, 'sí R0000ABCD')
+  assert.equal(target.status, 'approved')
+  assert.equal(queued.filter(row => row.dedupeKey.startsWith('admin:')).length, 0)
+})
+
+test('simulated approvals and rejections are confirmed to the administrator in one short line', async () => {
+  const approved = rechargeAdminFixture(15_000)
+  await approved.decide(41, 'sí R0000ABCD')
+  assert.equal(approved.queued.at(-1)!.body, '✅ R0000ABCD · Aprobada por $15.000 (simulación)')
+  const rejected = rechargeAdminFixture(15_000)
+  await rejected.decide(42, 'rechazo R0000ABCD: foto ilegible')
+  assert.equal(rejected.queued.at(-1)!.body, '❌ R0000ABCD · Rechazada')
+  assert.equal(rejected.target.status, 'rejected')
 })
