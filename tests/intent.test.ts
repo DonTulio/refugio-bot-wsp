@@ -135,3 +135,16 @@ test('blocked reply uses only validated model wording and falls back on unsafe o
   ;(withApiKey as unknown as { client: unknown }).client = { responses: { create: async () => { throw new Error('simulated outage') } } }
   assert.equal(await withApiKey.blockedReply({ reason: 'future', nextAction: next }, fallback), fallback)
 })
+
+test('an explicit request to create an account starts registration even if the model says otherwise', async () => {
+  const withApiKey = new IntentAgent({ openaiApiKey: 'test-key', openaiModel: 'gpt-6-luna' } as AppConfig)
+  ;(withApiKey as unknown as { client: unknown }).client = { responses: { create: async () => ({ output_text: '{"kind":"other","amount":null}' }) } }
+  for (const text of ['quiero crear una cuenta', 'Quiero crear una cuenta', 'necesito crear mi cuenta', 'quisiera abrir una cuenta',
+    'quiero registrarme', 'me gustaría registrarme', 'quiero una cuenta nueva', 'crear cuenta', 'Registro', 'hola, quiero hacerme una cuenta']) {
+    assert.equal((await withApiKey.clientIntent(text)).kind, 'registration', text)
+  }
+  for (const text of ['no quiero crear una cuenta', 'todavía no quiero registrarme', 'quiero crear una cuenta bancaria',
+    'quiero retirar a mi cuenta', 'quiero cargar mi cuenta', '¿cómo creo una cuenta?']) {
+    assert.notEqual((await withApiKey.clientIntent(text)).kind, 'registration', text)
+  }
+})

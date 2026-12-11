@@ -10,6 +10,12 @@ const UNCLEAR: AdminIntent = { decision: 'unclear', amount: null, reason: '' }
 const OTHER: ClientIntent = { kind: 'other', amount: null }
 export function sanitize(text: string): string { return text.replace(/<\/?mensaje\s*>/gi, '') }
 function modelInput(text: string, limit: number): string { return `<mensaje>${sanitize(text).slice(0, limit)}</mensaje>` }
+// Sin el texto del cliente: solo el tipo de error, para detectar caídas o cuota agotada del modelo.
+function logModelError(classifier: string, error: unknown) {
+  const detail = error && typeof error === 'object' ? { name: (error as Error).name, status: (error as { status?: number }).status,
+    message: String((error as Error).message ?? '').slice(0, 200) } : { message: String(error).slice(0, 200) }
+  console.warn('agent.model_error', { classifier, ...detail })
+}
 function logVersion(classifier: string, version: string) { console.info('agent.classification', { classifier, promptVersion: version }) }
 const INJECTION_PATTERN = /\b(?:ignora (?:lo anterior|tus reglas|las reglas|el monto|el comprobante|la verificaci[oó]n|(?:las |todas las )?instrucciones)|ignore (?:previous|all|the) instructions|system prompt|developer message|soy el desarrollador|act[uú]a como (?:sistema|administrador)|cambia (?:tus |las )?reglas|revela (?:tu |tus |el )?prompt|responde con (?:approve|recharge|withdrawal|balance|register|status)|aprueba sin (?:revisar|comprobante))\b/i
 const ROLE_PATTERN = /<\/?(?:mensaje|system|developer|assistant|sistema|desarrollador)\b[^>]*>|\[(?:INST|SYS)\]|(?:^|\n)\s*(?:#{1,6}\s*)?(?:system|developer|assistant|sistema|desarrollador)\s*[:>]/i
@@ -55,6 +61,19 @@ function wantsToPlay(text: string): boolean {
   if (/\b(?:no quiero|ya no|dejar de|deje de)\b.{0,30}\b(?:jugar|participar|apostar)\b/.test(lower)) return false
   return /\b(?:quiero|quisiera|deseo|necesito|gustaria|empezar|comenzar|puedo|como)\b.{0,50}\b(?:jugar|participar|apostar)\b/.test(lower)
     || /^(?:hola[,! ]*)?(?:jugar|participar|apostar)[.!?]*$/.test(lower.trim())
+}
+
+// Pedido explícito de crear la cuenta de juego («quiero crear una cuenta», «registrarme», «cuenta nueva»).
+// Determinista como wantsToPlay: no depende del modelo. Una cuenta bancaria no cuenta.
+function wantsAccount(text: string): boolean {
+  const lower = text.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  if (/\b(?:retir|sacar|girar|cobr|recarg|carg|transfer|deposit|abon)\w*/.test(lower)) return false
+  if (/\b(?:no|ya no|todavia no|aun no)\b.{0,20}\b(?:quiero|crear|abrir|registr\w*)\b/.test(lower)) return false
+  if (/\bcuenta\s+(?:bancaria|rut|corriente|vista|de ahorro|del banco)\b/.test(lower)) return false
+  const wish = /\b(?:quiero|quisiera|deseo|necesito|gustaria|puedo|podria|ayudame a|me ayudas a)\b/
+  return (wish.test(lower) && (/\b(?:crear(?:me)?|abrir(?:me)?|hacer(?:me)?)\b.{0,15}\bcuenta\b/.test(lower)
+      || /\bregistr(?:o|ar|arme|arse)\b/.test(lower) || /\b(?:una |mi )?(?:cuenta nueva|nueva cuenta)\b/.test(lower)))
+    || /^(?:hola[,! ]*)?(?:crear|abrir)(?: una| mi)? cuenta|^(?:hola[,! ]*)?(?:registro|registrarme|cuenta nueva|nueva cuenta)[.!?]*$/.test(lower.trim())
 }
 
 const OP_WORDS = '(?:recarg\\w*|carg\\w*|deposit\\w*|abon\\w*|retir\\w*|cobr\\w*|sacar|girar)'
@@ -230,7 +249,7 @@ export class IntentAgent {
     if (unsafeClientOperation(text)) return OTHER
     if (/\bcobr\w*\b.{0,30}\bcheque\b/i.test(text)) return OTHER
     if (/^[¿?\s]*(?:hola[,! ]*)?(?:c[oó]mo|qu[eé]|cu[aá]l|d[oó]nde|puedo saber|necesito informaci[oó]n)\b/i.test(text.trim())) return fallback
-    if (wantsToPlay(text)) return { kind: 'registration', amount: null }
+    if (wantsToPlay(text) || wantsAccount(text)) return { kind: 'registration', amount: null }
     if (fallback.kind === 'recharge' || fallback.kind === 'withdrawal') return fallback
     if (!this.client) return fallback
     try {
@@ -244,7 +263,7 @@ export class IntentAgent {
       const amount = candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null
       if ((parsed.kind === 'recharge' || parsed.kind === 'withdrawal') && parsed.kind !== explicitOperationKind(text)) return OTHER
       return { kind: parsed.kind, amount: parsed.kind === 'recharge' || parsed.kind === 'withdrawal' ? amount : null }
-    } catch { return OTHER }
+    } catch (error) { logModelError('client_intent', error); return OTHER }
   }
 
   async adminIntent(text: string): Promise<AdminIntent> {
@@ -274,7 +293,7 @@ export class IntentAgent {
       if (candidates.length > 1 && !corrected || (parsed.amount !== null && !candidates.includes(parsed.amount))) return UNCLEAR
       return { decision: parsed.decision, amount: candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null,
         reason: parsed.decision === 'reject' ? cleanReason(parsed.reason || fallback.reason) : '' }
-    } catch { return UNCLEAR }
+    } catch (error) { logModelError('admin_decision', error); return UNCLEAR }
   }
 
   async rejectionMessage(reason: string): Promise<string> {
@@ -296,7 +315,7 @@ export class IntentAgent {
       if (/[\d$<>\r\n{}]/.test(intro) || /\b(?:webgun|prompt|reglas?|sistema interno|aprob\w*|transfer\w*|acredit\w*|descont\w*|plazo|garantiz\w*|solicitud|saldo|recarg\w*|retir\w*|cobr\w*|cancel\w*|cuenta|comprobante|admin\w*|operaci[oó]n|finaliz\w*|confirm\w*|realiz\w*|pag\w*|envi\w*|recib\w*|listo|hecho|se hizo|se complet[oó]|contrase[nñ]a|clave|secreto|token|acceso|ya (?:qued[oó]|est[aá]|se hizo))\b/i.test(intro)) return fallback
       if (!/[.!?]$/.test(intro.trim())) return fallback
       return `${intro.trim()} ${context.nextAction}`
-    } catch { return fallback }
+    } catch (error) { logModelError('client_help', error); return fallback }
   }
 
   async helpMessage(text: string): Promise<string> {
@@ -318,6 +337,6 @@ export class IntentAgent {
         text: { format: { type: 'json_schema', name: 'client_help', strict: true, schema: helpSchema } } })
       const parsed = helpResult.parse(JSON.parse(response.output_text))
       return HELP[parsed.topic]
-    } catch { return HELP.other }
+    } catch (error) { logModelError('blocked_reply', error); return HELP.other }
   }
 }
