@@ -4,6 +4,7 @@ import type { AppConfig } from '../config.js'
 import { ADMIN_DECISION_PROMPT, ADMIN_DECISION_PROMPT_VERSION, BLOCKED_REPLY_PROMPT, BLOCKED_REPLY_PROMPT_VERSION, CLIENT_HELP_PROMPT, CLIENT_HELP_PROMPT_VERSION, CLIENT_INTENT_PROMPT, CLIENT_INTENT_PROMPT_VERSION, CLIENT_UNDERSTAND_PROMPT, CLIENT_UNDERSTAND_PROMPT_VERSION } from './prompts.js'
 import { understandInput, understandResult, understandSchema, type ConversationContext, type Understanding } from './understand.js'
 
+export type UnderstandCall = { result: Understanding | null; error: string | null; latencyMs: number }
 export type ClientIntent = { kind: 'registration' | 'recharge' | 'withdrawal' | 'other'; amount: number | null }
 export type AdminIntent = { decision: 'approve' | 'reject' | 'unclear'; amount: number | null; reason: string }
 
@@ -264,7 +265,7 @@ export class IntentAgent {
       const amount = candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null
       if ((parsed.kind === 'recharge' || parsed.kind === 'withdrawal') && parsed.kind !== explicitOperationKind(text)) return OTHER
       return { kind: parsed.kind, amount: parsed.kind === 'recharge' || parsed.kind === 'withdrawal' ? amount : null }
-    } catch (error) { logModelError('client_intent', error); return OTHER }
+    } catch (error) { this.modelError('client_intent', error); return OTHER }
   }
 
   async adminIntent(text: string): Promise<AdminIntent> {
@@ -294,7 +295,7 @@ export class IntentAgent {
       if (candidates.length > 1 && !corrected || (parsed.amount !== null && !candidates.includes(parsed.amount))) return UNCLEAR
       return { decision: parsed.decision, amount: candidates.length === 1 ? candidates[0] : corrected ? candidates.at(-1) ?? null : null,
         reason: parsed.decision === 'reject' ? cleanReason(parsed.reason || fallback.reason) : '' }
-    } catch (error) { logModelError('admin_decision', error); return UNCLEAR }
+    } catch (error) { this.modelError('admin_decision', error); return UNCLEAR }
   }
 
   async rejectionMessage(reason: string): Promise<string> {
@@ -316,14 +317,25 @@ export class IntentAgent {
       if (/[\d$<>\r\n{}]/.test(intro) || /\b(?:webgun|prompt|reglas?|sistema interno|aprob\w*|transfer\w*|acredit\w*|descont\w*|plazo|garantiz\w*|solicitud|saldo|recarg\w*|retir\w*|cobr\w*|cancel\w*|cuenta|comprobante|admin\w*|operaci[oó]n|finaliz\w*|confirm\w*|realiz\w*|pag\w*|envi\w*|recib\w*|listo|hecho|se hizo|se complet[oó]|contrase[nñ]a|clave|secreto|token|acceso|ya (?:qued[oó]|est[aá]|se hizo))\b/i.test(intro)) return fallback
       if (!/[.!?]$/.test(intro.trim())) return fallback
       return `${intro.trim()} ${context.nextAction}`
-    } catch (error) { logModelError('client_help', error); return fallback }
+    } catch (error) { this.modelError('client_help', error); return fallback }
   }
 
   get hasModel(): boolean { return !!this.client }
+  get model(): string { return this.config.openaiModel }
+
+  // Aviso de errores del modelo para la auditoría (lo conecta FlowService).
+  onModelError?: (classifier: string, detail: string) => void
+
+  private modelError(classifier: string, error: unknown) {
+    logModelError(classifier, error)
+    const status = error && typeof error === 'object' && 'status' in error ? ` ${String((error as { status?: unknown }).status)}` : ''
+    try { this.onModelError?.(classifier, `${(error as Error)?.name ?? 'Error'}${status}`.slice(0, 120)) } catch { /* sin efecto */ }
+  }
 
   // Modelo primero: interpreta el mensaje con estado e historial. null = sin modelo o error (el flujo usa sus reglas).
-  async understandClient(text: string, context: ConversationContext): Promise<Understanding | null> {
-    if (!this.client) return null
+  async understandClient(text: string, context: ConversationContext): Promise<UnderstandCall> {
+    const started = Date.now()
+    if (!this.client) return { result: null, error: 'sin modelo', latencyMs: 0 }
     logVersion('client_understand', CLIENT_UNDERSTAND_PROMPT_VERSION)
     try {
       const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
@@ -332,8 +344,12 @@ export class IntentAgent {
         text: { format: { type: 'json_schema', name: 'client_understand', strict: true, schema: understandSchema } } })
       const parsed = understandResult.parse(JSON.parse(response.output_text))
       console.info('agent.understanding', { action: parsed.action, stage: context.stage })
-      return parsed
-    } catch (error) { logModelError('client_understand', error); return null }
+      return { result: parsed, error: null, latencyMs: Date.now() - started }
+    } catch (error) {
+      logModelError('client_understand', error)
+      const status = error && typeof error === 'object' && 'status' in error ? ` ${String((error as { status?: unknown }).status)}` : ''
+      return { result: null, error: `${(error as Error)?.name ?? 'Error'}${status}`.slice(0, 120), latencyMs: Date.now() - started }
+    }
   }
 
   async helpMessage(text: string): Promise<string> {
@@ -355,6 +371,6 @@ export class IntentAgent {
         text: { format: { type: 'json_schema', name: 'client_help', strict: true, schema: helpSchema } } })
       const parsed = helpResult.parse(JSON.parse(response.output_text))
       return HELP[parsed.topic]
-    } catch (error) { logModelError('blocked_reply', error); return HELP.other }
+    } catch (error) { this.modelError('blocked_reply', error); return HELP.other }
   }
 }

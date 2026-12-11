@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import Conversations from './Conversations.vue'
+import Audit from './Audit.vue'
 import { kindLabel, phoneOf, statusLabel } from './thread'
 
 type Session = { username: string; csrfToken: string }
@@ -11,6 +12,7 @@ const session = ref<Session | null>(null)
 const admin = ref<AdminInfo | null>(null)
 const requests = ref<RequestRow[]>([])
 const tick = ref(0)
+const auditJid = ref<string | null>(null)
 const contacts = ref<ContactRow[]>([])
 const transferInstructions = ref('')
 const username = ref(''), password = ref(''), phone = ref(''), sender = ref(''), messageText = ref('')
@@ -101,7 +103,7 @@ async function logout() {
   catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
   finally { busy.value = false }
 }
-function selectContact(jid: string) { if (admin.value?.whatsappMode === 'mock') sender.value = phoneOf(jid) }
+function selectContact(jid: string) { auditJid.value = jid; if (admin.value?.whatsappMode === 'mock') sender.value = phoneOf(jid) }
 function money(value: number | null) { return value === null ? 'Por confirmar' : `$${value.toLocaleString('es-CL')}` }
 function operationStatus() {
   if (admin.value?.webgunWithdrawalMode === 'live') return admin.value.webgunWithdrawalRestricted ? 'Retiro Webgun limitado' : 'Retiro Webgun activo'
@@ -131,6 +133,7 @@ function operationDescription() {
       <section v-if="admin?.whatsappMode === 'mock'" class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Simular mensaje entrante</h3><p class="mt-1 text-sm text-slate-600">Usa un número de cliente. Para decidir, usa tu número de administrador y escribe «sí R…» o «rechazo R…: motivo».</p><form class="mt-4 grid gap-3 md:grid-cols-[220px_1fr_auto]" @submit.prevent="simulate"><input v-model="sender" required placeholder="Número remitente" class="rounded-lg border border-slate-300 p-2" /><input v-model="messageText" placeholder="Mensaje" class="rounded-lg border border-slate-300 p-2" /><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Enviar prueba</button><label class="text-sm text-slate-600 md:col-span-3">Comprobante opcional: <input type="file" accept="image/*,application/pdf" @change="file = ($event.target as HTMLInputElement).files?.[0] ?? null" /></label></form></section>
       <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Solicitudes</h3><p v-if="!requests.length" class="mt-4 text-sm text-slate-500">Aún no hay solicitudes.</p><div v-else class="mt-4 overflow-x-auto"><table class="w-full min-w-[750px] text-left text-sm"><thead><tr class="border-b text-slate-500"><th class="py-2">Código</th><th>Tipo</th><th>Cliente</th><th>Monto</th><th>Estado</th><th>Comprobante</th><th>Destino</th></tr></thead><tbody><tr v-for="item in requests" :key="item.id" class="border-b border-slate-100"><td class="py-3 font-mono font-semibold">{{ item.code }}</td><td>{{ kindLabel(item.kind) }}</td><td>{{ phoneOf(item.contactJid) }}</td><td>{{ money(item.approvedAmount ?? item.requestedAmount) }}</td><td>{{ statusLabel(item.status) }}</td><td>{{ item.hasProof ? 'Sí' : '—' }}</td><td><details v-if="item.kind === 'withdrawal' && item.summary"><summary class="cursor-pointer">Ver datos</summary><p class="mt-2 max-w-xs whitespace-pre-wrap break-words">{{ item.summary }}</p></details><span v-else>—</span></td></tr></tbody></table></div></section>
       <Conversations :contacts="contacts" :requests="requests" :tick="tick" :admin-jid="admin?.whatsappJid ?? null" :busy="busy" @select="selectContact" @retry="retryMessage" />
+      <Audit :tick="tick" :jid="auditJid" @clear="auditJid = null" />
     </div>
   </main>
 </template>

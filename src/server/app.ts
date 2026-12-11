@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import { and, desc, eq, gt, inArray } from 'drizzle-orm'
-import { admins, adminSessions, auditEvents, contacts, incomingMessages, outgoingMessages, requests, transferSettings, webgunAccounts } from '../db/schema.js'
+import { admins, adminSessions, agentLogs, auditEvents, contacts, incomingMessages, outgoingMessages, requests, requestEvents, transferSettings, webgunAccounts } from '../db/schema.js'
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
 import { FlowService } from '../flow/service.js'
+import { recordAdminAudit } from '../audit/events.js'
 import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
@@ -97,12 +98,14 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     if (!admin || !valid) {
       attempts.set(key, { count: (attempt?.until ?? 0) > now ? attempt!.count + 1 : 1, until: now + 15 * 60 * 1000 })
       if (attempts.size > 5000) attempts.clear()
+      await recordAdminAudit(db, { adminId: admin?.id ?? null, event: 'admin.login_failed',
+        detail: `usuario «${username.slice(0, 40)}»${admin ? '' : ' (no existe)'}` })
       return reply.code(401).send({ error: 'Credenciales incorrectas' })
     }
     attempts.delete(key)
     const token = newSessionToken()
     await db.insert(adminSessions).values({ tokenHash: tokenHash(token), adminId: admin.id, expiresAt: new Date(now + SESSION_MS) })
-    await db.insert(auditEvents).values({ adminId: admin.id, event: 'admin.login' })
+    await recordAdminAudit(db, { adminId: admin.id, event: 'admin.login' })
     reply.header('Set-Cookie', sessionCookie(token, config.nodeEnv === 'production', SESSION_MS / 1000))
     return { username: admin.username, csrfToken: csrfToken(config.sessionSecret, token) }
   })
@@ -120,7 +123,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
       return reply.code(403).send({ error: 'Solicitud no autorizada' })
     }
     await db.delete(adminSessions).where(eq(adminSessions.tokenHash, tokenHash(session.token)))
-    await db.insert(auditEvents).values({ adminId: session.admin.id, event: 'admin.logout' })
+    await recordAdminAudit(db, { adminId: session.admin.id, event: 'admin.logout' })
     reply.header('Set-Cookie', sessionCookie('', config.nodeEnv === 'production', 0))
     return { ok: true }
   })
@@ -166,7 +169,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
       nextAttemptAt: new Date(), leaseUntil: null })
       .where(and(eq(outgoingMessages.id, id), eq(outgoingMessages.status, 'failed')))
     if (updated[0].affectedRows !== 1) return reply.code(409).send({ error: 'El mensaje no está pendiente de reintento' })
-    await db.insert(auditEvents).values({ adminId: admin.id, event: 'message.retry' })
+    await recordAdminAudit(db, { adminId: admin.id, event: 'message.retry', detail: `mensaje ${id}` })
     return { ok: true }
   })
 
@@ -199,6 +202,29 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     return { incoming, outgoing, requests: contactRequests }
   })
 
+  // Seguimiento: línea de tiempo de solicitudes, interpretaciones del modelo y acciones del panel.
+  app.get<{ Querystring: { jid?: string; requestId?: string; limit?: string } }>('/api/admin/audit', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const limit = Math.min(Math.max(Number(request.query.limit) || 200, 1), 500)
+    const jid = request.query.jid && /^[\w.@-]{5,100}$/.test(request.query.jid) ? request.query.jid : null
+    const requestId = request.query.requestId && /^[\w-]{36}$/.test(request.query.requestId) ? request.query.requestId : null
+    const eventsWhere = requestId ? eq(requestEvents.requestId, requestId) : jid ? eq(requestEvents.contactJid, jid) : undefined
+    const events = await db.select({ id: requestEvents.id, requestId: requestEvents.requestId, requestCode: requestEvents.requestCode,
+      contactJid: requestEvents.contactJid, kind: requestEvents.kind, event: requestEvents.event, fromStatus: requestEvents.fromStatus,
+      toStatus: requestEvents.toStatus, actor: requestEvents.actor, admin: admins.username, amount: requestEvents.amount,
+      detail: requestEvents.detail, createdAt: requestEvents.createdAt })
+      .from(requestEvents).leftJoin(admins, eq(admins.id, requestEvents.adminId))
+      .where(eventsWhere).orderBy(desc(requestEvents.id)).limit(limit)
+    const agent = requestId ? [] : await db.select().from(agentLogs)
+      .where(jid ? eq(agentLogs.contactJid, jid) : undefined).orderBy(desc(agentLogs.id)).limit(limit)
+    // Acciones del panel: las de una solicitud, o todas en la vista general (no se filtran por contacto).
+    const audit = jid && !requestId ? [] : await db.select({ id: auditEvents.id, admin: admins.username, event: auditEvents.event,
+      requestId: auditEvents.requestId, detail: auditEvents.detail, createdAt: auditEvents.createdAt })
+      .from(auditEvents).leftJoin(admins, eq(admins.id, auditEvents.adminId))
+      .where(requestId ? eq(auditEvents.requestId, requestId) : undefined).orderBy(desc(auditEvents.id)).limit(limit)
+    return { events, agent, audit }
+  })
+
   app.get('/api/admin/settings/recharge', async (request, reply) => {
     if (!await adminAccess(request, reply)) return
     const [settings] = await db.select({ instructions: transferSettings.instructions,
@@ -215,7 +241,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const instructions = request.body.instructions.trim()
     await db.insert(transferSettings).values({ id: 1, instructions })
       .onDuplicateKeyUpdate({ set: { instructions, updatedAt: new Date() } })
-    await db.insert(auditEvents).values({ adminId: admin.id, event: 'settings.recharge.updated' })
+    await recordAdminAudit(db, { adminId: admin.id, event: 'settings.recharge.updated', detail: instructions })
     return { ok: true }
   })
 
@@ -236,7 +262,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     }
     try { await db.update(admins).set({ whatsappJid: jid }).where(eq(admins.id, admin.id)) }
     catch { return reply.code(409).send({ error: 'Ese número ya está asignado a otro administrador' }) }
-    await db.insert(auditEvents).values({ adminId: admin.id, event: 'admin.whatsapp.updated' })
+    await recordAdminAudit(db, { adminId: admin.id, event: 'admin.whatsapp.updated', detail: current?.jid ? `antes ${current.jid}, ahora ${jid}` : `ahora ${jid}` })
     return { jid }
   })
 
@@ -258,7 +284,8 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
         mediaData: { type: 'string', maxLength: 3_000_000 }, mediaMime: { type: 'string', maxLength: 100 },
         quotedMessageId: { type: 'string', maxLength: 160 } } } },
   }, async (request, reply) => {
-    if (!await adminAccess(request, reply, true)) return
+    const simulator = await adminAccess(request, reply, true)
+    if (!simulator) return
     if (config.whatsappMode !== 'mock' || config.nodeEnv === 'production') return reply.code(404).send({ error: 'Disponible solo en simulación local' })
     const raw = request.body.sender.trim()
     const senderJid = /^\d{8,20}$/.test(raw) ? `${raw}@s.whatsapp.net` : raw
@@ -266,6 +293,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     await flow.accept({ instance: 'mock', messageId: randomUUID(), senderJid,
       text: request.body.text, mediaData: request.body.mediaData, mediaMime: request.body.mediaMime,
       quotedMessageId: request.body.quotedMessageId })
+    await recordAdminAudit(db, { adminId: simulator.id, event: 'simulator.message', detail: `como ${senderJid}` })
     await flow.tick()
     return { accepted: true }
   })

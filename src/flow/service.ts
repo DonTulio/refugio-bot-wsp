@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, auditEvents, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
+import { admins, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { IntentAgent, amountsIn, defersRegistration, explicitOperationKind, suspiciousInstruction, unsafeClientOperation } from '../agent/intent.js'
 import { EvolutionClient, type Inbound } from '../whatsapp/evolution.js'
 import { seal, unseal } from '../security/sealed.js'
@@ -11,6 +11,8 @@ import { allowedWithdrawalAmount, clientWithdrawalDecision, FIRST_WITHDRAWAL_MIN
 import { hasDebitedWithdrawal } from './withdrawal-history.js'
 import { accessText } from './access.js'
 import { planFor, type ConversationContext, type ConversationStage } from '../agent/understand.js'
+import { CLIENT_UNDERSTAND_PROMPT_VERSION } from '../agent/prompts.js'
+import { recordAdminAudit, recordAgentLog, recordRequestEvent, type RequestEvent, type RequestRef } from '../audit/events.js'
 import { acceptsInvitation, accessLinkDue, asksForAccess, batchReady, combineMessages, customerNameFrom, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, mentionsPlaying, type Incoming } from './conversation.js'
 import { correctedProofDecisionAllowed, latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
@@ -104,6 +106,9 @@ export class FlowService {
 
   constructor(private config: AppConfig, private db: Database) {
     this.agent = new IntentAgent(config)
+    this.agent.onModelError = (classifier, detail) => {
+      void recordAgentLog(this.db, { classifier, promptVersion: '-', model: this.agent.model, outcome: 'error', reason: detail })
+    }
     this.evolution = new EvolutionClient(config)
   }
 
@@ -263,8 +268,10 @@ export class FlowService {
     }
     await this.queue(`proof:${request.id}`, request.assignedAdminId ? await this.adminJid(request.assignedAdminId) : 'UNASSIGNED',
       `Comprobante de solicitud ${request.code}`, request.id, mediaData, mediaMime)
-    await this.db.update(requests).set({ hasProof: 1, updatedAt: new Date() })
+    const marked = await this.db.update(requests).set({ hasProof: 1, updatedAt: new Date() })
       .where(and(eq(requests.id, request.id), eq(requests.status, 'collecting')))
+    if (marked[0].affectedRows === 1) await recordRequestEvent(this.db, { id: request.id, code: request.code, contactJid: message.senderJid, kind: 'recharge' },
+      { event: 'proof_received', actor: 'client' })
     return true
   }
 
@@ -292,6 +299,7 @@ export class FlowService {
         const updated = await tx.update(requests).set({ updatedAt: new Date() })
           .where(and(eq(requests.id, request.id), eq(requests.status, request.status)))
         if (updated[0].affectedRows !== 1) return false
+        await recordRequestEvent(tx, request, { event: 'proof_added', actor: 'client', detail: 'comprobante adicional' })
         await tx.insert(outgoingMessages).values({ dedupeKey: `proof-correction:${request.id}:${message.id}`,
           recipientJid: recipient, requestId: request.id, body: `Comprobante adicional de ${request.code}; conserva también el original.`,
           mediaData, mediaMime })
@@ -317,6 +325,8 @@ export class FlowService {
       const updated = await tx.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
         .where(and(eq(requests.id, withdrawal.id), inArray(requests.status, ['collecting', 'awaiting_client_confirmation'])))
       if (updated[0].affectedRows !== 1) return false
+      await recordRequestEvent(tx, { id: withdrawal.id, code: withdrawal.code, contactJid: jid, kind: 'withdrawal' },
+        { event: 'status_changed', to: 'cancelled', actor: 'client', detail: 'el cliente anuló el retiro' })
       await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, withdrawal.id))
       return true
     })
@@ -397,8 +407,14 @@ export class FlowService {
     // canónica que las reglas de abajo ejecutan. Sin modelo o ante un error, las reglas usan el texto original.
     if (incomingText && !message.mediaData && this.agent.hasModel) {
       const context = await this.conversationContext(message, active)
-      const understood = await this.agent.understandClient(incomingText, context)
-      const plan = understood ? planFor(understood, incomingText, context) : { kind: 'original' as const }
+      const call = await this.agent.understandClient(incomingText, context)
+      const plan = call.result ? planFor(call.result, incomingText, context) : { kind: 'original' as const, reason: call.error ?? 'sin respuesta' }
+      await recordAgentLog(this.db, { contactJid: message.senderJid, incomingMessageId: message.id, classifier: 'client_understand',
+        promptVersion: CLIENT_UNDERSTAND_PROMPT_VERSION, model: this.agent.model, stage: context.stage,
+        action: call.result?.action ?? null, latencyMs: call.latencyMs,
+        outcome: !call.result ? 'error' : plan.kind === 'canonical' ? 'applied' : plan.kind === 'reply' ? 'reply' : 'fallback',
+        reason: plan.kind === 'original' ? plan.reason : plan.kind === 'canonical'
+          ? call.result?.action === 'provide_name' ? 'orden: nombre recibido' : `orden: ${plan.text.slice(0, 60)}` : null })
       if (plan.kind === 'reply') {
         await this.queue(`client:reply:${message.id}`, message.senderJid, plan.text)
         return
@@ -410,8 +426,10 @@ export class FlowService {
     }
     if (defersRegistration(incomingText)) {
       if (active?.kind === 'registration' && active.status === 'collecting') {
-        await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
+        const deferred = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+        if (deferred[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting', to: 'cancelled',
+          actor: 'client', detail: 'el cliente postergó el registro' })
         active = undefined
       }
       await this.queue(`client:registration-deferred:${message.id}`, message.senderJid,
@@ -473,8 +491,10 @@ export class FlowService {
         }
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
-        if (cancelled[0].affectedRows === 1) await this.queue(`client:recharge-cancelled:${active.id}`, message.senderJid,
-          'Cancelé tu recarga. No se cargó saldo.')
+        if (cancelled[0].affectedRows === 1) {
+          await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting', to: 'cancelled', actor: 'client', detail: 'el cliente anuló la recarga' })
+          await this.queue(`client:recharge-cancelled:${active.id}`, message.senderJid, 'Cancelé tu recarga. No se cargó saldo.')
+        }
         return
       }
       if (clearWithdrawalRequest(incomingText)) {
@@ -486,6 +506,8 @@ export class FlowService {
         }
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting'), eq(requests.hasProof, 0)))
+        if (cancelled[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting', to: 'cancelled',
+          actor: 'client', detail: 'recarga sin comprobante cerrada: el cliente pidió un retiro' })
         if (cancelled[0].affectedRows !== 1) {
           await this.queue(`client:recharge-switch-retry:${message.id}`, message.senderJid,
             'Tu recarga cambió mientras procesaba tu mensaje. Escríbeme «quiero retirar» otra vez.')
@@ -522,8 +544,10 @@ export class FlowService {
         amountsIn(message.text ?? '').length > 1 && stated === null
       const amount = ambiguous ? null : validAmount(stated) ? stated : active.requestedAmount
       if (ambiguous || (validAmount(stated) && stated !== active.requestedAmount)) {
-        await this.db.update(requests).set({ requestedAmount: amount, updatedAt: new Date() })
+        const changed = await this.db.update(requests).set({ requestedAmount: amount, updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+        if (changed[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'amount_changed', actor: 'client', amount,
+          detail: amount === null ? 'monto ambiguo: queda sin monto' : null })
       }
       let hasProof = !!active.hasProof
       const cached = !message.mediaData && !hasProof ? await this.cachedProof(message.senderJid) : undefined
@@ -546,6 +570,8 @@ export class FlowService {
       }
       const ready = await this.db.update(requests).set({ status: 'awaiting_approval', hasProof: 1, updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      if (ready[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting', to: 'awaiting_approval',
+        actor: 'client', amount: validAmount(amount) ? amount : null, detail: 'comprobante completo' })
       if (ready[0].affectedRows === 1 && active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
         await this.adminJid(active.assignedAdminId),
         validAmount(amount)
@@ -559,8 +585,11 @@ export class FlowService {
       if (/^(?:mejor\s+)?(?:cancela|cancelar|olv[ií]dalo|no quiero|ya no)\b/i.test(incomingText)) {
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
-        if (cancelled[0].affectedRows === 1) await this.queue(`client:registration-cancelled:${active.id}`, message.senderJid,
-          'Listo, no crearé tu cuenta. Cuando quieras, escríbeme «quiero jugar».')
+        if (cancelled[0].affectedRows === 1) {
+          await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting', to: 'cancelled', actor: 'client', detail: 'el cliente anuló el registro' })
+          await this.queue(`client:registration-cancelled:${active.id}`, message.senderJid,
+            'Listo, no crearé tu cuenta. Cuando quieras, escríbeme «quiero jugar».')
+        }
         return
       }
       const name = message.mediaData || greetingOnly(incomingText) || explicitOperationKind(incomingText) ||
@@ -573,6 +602,8 @@ export class FlowService {
       await this.db.update(contacts).set({ customerName: name }).where(eq(contacts.jid, message.senderJid))
       const ready = await this.db.update(requests).set({ status: 'awaiting_approval', updatedAt: new Date(),
         nextReminderAt: new Date(Date.now() + REMINDER_MS) }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      if (ready[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting', to: 'awaiting_approval',
+        actor: 'client', amount: active.requestedAmount, detail: 'nombre o apodo recibido' })
       // Clave propia: client:new:<id> ya la usó la pregunta por el nombre y la repetida se descartaría en silencio.
       if (ready[0].affectedRows === 1) await this.queue(`client:registration-named:${active.id}`, message.senderJid,
         `¡Gracias, ${name}! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`)
@@ -594,8 +625,10 @@ export class FlowService {
           'Envíame banco, tipo y número de cuenta en un solo mensaje. Para anular el retiro, escribe «cancelar».')
         return
       }
-      await this.db.update(requests).set({ status: 'awaiting_client_confirmation', summary: details.slice(0, 1000),
+      const withDestination = await this.db.update(requests).set({ status: 'awaiting_client_confirmation', summary: details.slice(0, 1000),
         updatedAt: new Date() }).where(and(eq(requests.id, active.id), eq(requests.status, 'collecting')))
+      if (withDestination[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'collecting',
+        to: 'awaiting_client_confirmation', actor: 'client', amount: active.requestedAmount, detail: 'cuenta de destino recibida' })
       await this.queue(`client:withdrawal-confirm:${active.id}`, message.senderJid,
         `Confirma tu retiro de ${money(active.requestedAmount)} a esta cuenta:\n${details.slice(0, 1000)}\nResponde «sí» para confirmar o «cancelar» para anularlo. Revisa bien los datos.`)
       return
@@ -606,7 +639,10 @@ export class FlowService {
         await this.db.transaction(async tx => {
           const updated = await tx.update(requests).set({ status: 'cancelled', updatedAt: new Date() })
             .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_client_confirmation')))
-          if (updated[0].affectedRows === 1) await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, active.id))
+          if (updated[0].affectedRows !== 1) return
+          await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, active.id))
+          await recordRequestEvent(tx, active, { event: 'status_changed', from: 'awaiting_client_confirmation', to: 'cancelled', actor: 'client',
+            detail: 'el cliente anuló el retiro al confirmar' })
         })
         await this.queue(`client:withdrawal-cancelled:${active.id}`, message.senderJid,
           'Listo, cancelé el retiro. No se descontó saldo.')
@@ -620,6 +656,8 @@ export class FlowService {
       const updated = await this.db.update(requests).set({ status: 'approved', approvedAmount: active.requestedAmount,
         clientConfirmedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_client_confirmation')))
+      if (updated[0].affectedRows === 1) await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'awaiting_client_confirmation',
+        to: 'approved', actor: 'client', amount: active.requestedAmount, detail: 'el cliente confirmó el retiro' })
       if (updated[0].affectedRows === 1) await this.queue(`client:withdrawal-accepted:${active.id}`, message.senderJid,
         'Confirmado. Te aviso cuando se descuente.', active.id)
       return
@@ -640,6 +678,7 @@ export class FlowService {
       }
       await this.db.update(requests).set({ summary: correction, updatedAt: new Date() })
         .where(and(eq(requests.id, active.id), eq(requests.status, 'needs_review')))
+      await recordRequestEvent(this.db, active, { event: 'destination_corrected', actor: 'client', detail: 'nuevos datos de destino' })
       if (active.assignedAdminId) await this.queue(`admin:withdrawal-correction:${message.id}`, await this.adminJid(active.assignedAdminId),
         `${active.code}: el cliente informó nuevos datos de destino después del descuento WebGun. Verifica antes de transferir:\n${correction}`, active.id)
       await this.queue(`client:withdrawal-correction:${message.id}`, message.senderJid,
@@ -656,6 +695,8 @@ export class FlowService {
         const cancelled = await this.db.update(requests).set({ status: 'cancelled', nextReminderAt: null, updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
         if (cancelled[0].affectedRows === 1) {
+          await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'awaiting_approval', to: 'cancelled', actor: 'client',
+            detail: 'el cliente anuló la recarga en revisión' })
           if (active.assignedAdminId) await this.queue(`admin:recharge-cancelled:${active.id}`, await this.adminJid(active.assignedAdminId),
             `La recarga ${active.code} fue cancelada por el cliente. No la apruebes ni cargues saldo; conserva el comprobante para revisión.`, active.id)
           await this.queue(`client:recharge-cancelled:${active.id}`, message.senderJid,
@@ -676,6 +717,8 @@ export class FlowService {
           nextReminderAt: null, updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
         if (paused[0].affectedRows === 1) {
+          await recordRequestEvent(this.db, active, { event: 'status_changed', from: 'awaiting_approval', to: 'collecting', actor: 'client',
+            detail: 'varios montos: recarga pausada' })
           if (active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
             await this.adminJid(active.assignedAdminId),
             `MONTO POR ACLARAR · ${active.code}\nEl cliente mencionó varios montos. La recarga quedó pausada; no apruebes el aviso anterior. Te enviaré el monto aclarado.`, active.id)
@@ -689,6 +732,7 @@ export class FlowService {
           nextReminderAt: new Date(Date.now() + REMINDER_MS), updatedAt: new Date() })
           .where(and(eq(requests.id, active.id), eq(requests.status, 'awaiting_approval')))
         if (updated[0].affectedRows === 1) {
+          await recordRequestEvent(this.db, active, { event: 'amount_changed', actor: 'client', amount: corrected, detail: 'corrección en revisión' })
           if (active.assignedAdminId) await this.queue(`admin:recharge-update:${active.id}:${message.id}`,
             await this.adminJid(active.assignedAdminId),
             `MONTO CORREGIDO · ${active.code}\nEl cliente actualizó su recarga a ${money(corrected)}. El aviso anterior quedó desactualizado. Revisa el comprobante y responde a ESTE mensaje para aprobar o rechazar.`, active.id)
@@ -908,6 +952,8 @@ export class FlowService {
           await tx.insert(requests).values({ id, code: requestCode, contactJid: message.senderJid,
             kind: 'withdrawal', status: 'collecting', requestedAmount: amount })
           await tx.insert(withdrawalLocks).values({ contactJid: message.senderJid, requestId: id })
+          await recordRequestEvent(tx, { id, code: requestCode, contactJid: message.senderJid, kind: 'withdrawal' },
+            { event: 'created', to: 'collecting', actor: 'client', amount })
           if (balanceFresh) await tx.update(balanceQueries).set({ status: 'consumed', updatedAt: new Date() })
             .where(and(eq(balanceQueries.contactJid, message.senderJid), eq(balanceQueries.queryId, balanceQuery.queryId),
               inArray(balanceQueries.status, ['pending', 'checking', 'ready'])))
@@ -938,6 +984,8 @@ export class FlowService {
     await this.db.insert(requests).values({ id, code: requestCode, contactJid: message.senderJid,
       kind: intent.kind, status, requestedAmount: amount, summary: message.text?.slice(0, 1000),
       nextReminderAt: status === 'awaiting_approval' ? new Date(Date.now() + REMINDER_MS) : null })
+    await recordRequestEvent(this.db, { id, code: requestCode, contactJid: message.senderJid, kind: intent.kind },
+      { event: 'created', to: status, actor: 'client', amount, detail: knownName ? 'nombre ya conocido' : null })
     if (intent.kind === 'registration') {
       await this.queue(`client:new:${id}`, message.senderJid, knownName
         ? `¡Listo, ${knownName}! ✨ Pedí tu cuenta. Te aviso cuando esté creada.${this.registrationIsLive(message.senderJid) ? '' : ' (Simulación)'}`
@@ -953,6 +1001,8 @@ export class FlowService {
         await this.db.update(requests).set({ status: 'awaiting_approval',
           nextReminderAt: new Date(Date.now() + REMINDER_MS), updatedAt: new Date() })
           .where(and(eq(requests.id, id), eq(requests.status, 'collecting')))
+        await recordRequestEvent(this.db, { id, code: requestCode, contactJid: message.senderJid, kind: 'recharge' },
+          { event: 'status_changed', from: 'collecting', to: 'awaiting_approval', actor: 'client', amount, detail: 'comprobante recibido' })
       }
       await this.queue(`client:new:${id}`, message.senderJid,
         proofReceived
@@ -982,7 +1032,9 @@ export class FlowService {
           const requestUpdated = await tx.update(requests).set({ status: 'awaiting_payout', nextReminderAt: new Date(Date.now() + REMINDER_MS),
             updatedAt: new Date() }).where(and(eq(requests.id, target.id), eq(requests.status, 'needs_review')))
           if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de retiro cambió durante la conciliación')
-          await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.debit_manually_confirmed' })
+          await recordAdminAudit(tx, { adminId, event: 'withdrawal.debit_manually_confirmed', requestId: target.id })
+          await recordRequestEvent(tx, target, { event: 'status_changed', from: 'needs_review', to: 'awaiting_payout', actor: 'admin', adminId,
+            amount: target.approvedAmount, detail: 'descuento confirmado manualmente' })
           return true
         })
         if (resolved) await this.queue(`client:withdrawal-manually-confirmed:${target.id}`, target.contactJid,
@@ -1000,7 +1052,9 @@ export class FlowService {
             .where(and(eq(requests.id, target.id), eq(requests.status, 'needs_review')))
           if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de retiro cambió durante la conciliación')
           await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, target.id))
-          await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.no_debit_manually_confirmed' })
+          await recordAdminAudit(tx, { adminId, event: 'withdrawal.no_debit_manually_confirmed', requestId: target.id })
+          await recordRequestEvent(tx, target, { event: 'status_changed', from: 'needs_review', to: 'cancelled', actor: 'admin', adminId,
+            detail: 'sin descuento: solicitud cerrada' })
           return true
         })
         if (resolved) await this.queue(`client:withdrawal-no-debit:${target.id}`, target.contactJid,
@@ -1025,6 +1079,9 @@ export class FlowService {
         nextReminderAt: null, updatedAt: new Date() })
         .where(and(eq(requests.id, target.id), inArray(requests.status, ['awaiting_payout', 'needs_review']), eq(requests.assignedAdminId, adminId)))
       if (updated[0].affectedRows === 1) {
+        await recordRequestEvent(this.db, target, { event: 'status_changed', from: target.status, to: 'needs_review', actor: 'admin', adminId,
+          detail: `problema al transferir: ${reason}` })
+        await recordAdminAudit(this.db, { adminId, event: 'withdrawal.payout_problem', requestId: target.id, detail: reason })
         await this.queue(`client:payout-problem:${message.id}`, target.contactJid,
           `Tu retiro está en revisión por un problema al transferir: ${reason}. No se descontará otra vez. Para corregir la cuenta, responde «datos: banco, tipo y número».`, target.id)
         await this.queue(`admin:payout-problem:${message.id}`, message.senderJid,
@@ -1051,7 +1108,10 @@ export class FlowService {
         .where(and(eq(requests.id, target.id), inArray(requests.status, ['awaiting_payout', 'needs_review']), eq(requests.assignedAdminId, adminId)))
       if (updated[0].affectedRows !== 1) return false
       await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, target.id))
-      await tx.insert(auditEvents).values({ adminId, event: 'withdrawal.payout_confirmed' })
+      await recordAdminAudit(tx, { adminId, event: 'withdrawal.payout_confirmed', requestId: target.id,
+        detail: mediaData && mediaMime ? 'con comprobante' : 'sin comprobante' })
+      await recordRequestEvent(tx, target, { event: 'status_changed', from: target.status, to: 'completed', actor: 'admin', adminId,
+        amount: target.approvedAmount, detail: 'transferencia informada por el administrador' })
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:payout-complete:${target.id}`,
         requestId: target.id, recipientJid: target.contactJid,
         body: `✅ Tu retiro de ${money(target.approvedAmount)} fue transferido.` })
@@ -1133,7 +1193,11 @@ export class FlowService {
         adminReason: intent.decision === 'reject' ? intent.reason.slice(0, 500) : null, nextReminderAt: null, updatedAt: new Date() })
         .where(and(eq(requests.id, target.id), eq(requests.status, 'awaiting_approval'), eq(requests.assignedAdminId, adminId)))
       if (updated[0].affectedRows !== 1) return false
-      await tx.insert(auditEvents).values({ adminId, event: intent.decision === 'approve' ? 'request.approved' : 'request.rejected' })
+      await recordAdminAudit(tx, { adminId, event: intent.decision === 'approve' ? 'request.approved' : 'request.rejected',
+        requestId: target.id, detail: intent.decision === 'approve' ? `monto ${amount}` : intent.reason })
+      await recordRequestEvent(tx, target, { event: 'status_changed', from: 'awaiting_approval', to: nextStatus, actor: 'admin', adminId,
+        amount: intent.decision === 'approve' ? amount : null,
+        detail: intent.decision === 'reject' ? intent.reason : amount !== target.requestedAmount ? 'monto ajustado por el administrador' : null })
       return true
     })
     const realRegistration = target.kind === 'registration' && this.registrationIsLive(target.contactJid)
@@ -1227,6 +1291,7 @@ export class FlowService {
       const updated = await this.db.update(requests).set({ assignedAdminId: chosen.id, updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), isNull(requests.assignedAdminId)))
       if (updated[0].affectedRows === 1) {
+        await recordRequestEvent(this.db, request, { event: 'admin_assigned', actor: 'system', adminId: chosen.id })
         load.set(chosen.id, load.get(chosen.id)! + 1)
         assignedCount.set(chosen.id, (assignedCount.get(chosen.id) ?? 0) + 1)
       }
@@ -1271,6 +1336,8 @@ export class FlowService {
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows !== 1) return false
           await tx.insert(webgunJobs).values({ requestId: request.id })
+          await recordRequestEvent(tx, request, { event: 'status_changed', from: 'approved', to: 'processing', actor: 'system',
+            amount: request.approvedAmount, detail: 'enviada a la plataforma' })
           return true
         })
         continue // Sin aviso intermedio: el cliente recibe solo el resultado.
@@ -1279,6 +1346,8 @@ export class FlowService {
         const updated = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
           .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
         if (updated[0].affectedRows === 1) {
+          await recordRequestEvent(this.db, request, { event: 'status_changed', from: 'approved', to: 'needs_review', actor: 'system',
+            detail: 'retiro real desactivado' })
           const [admin] = await this.db.select({ jid: admins.whatsappJid }).from(admins).limit(1)
           if (admin?.jid) await this.queue(`admin:withdrawal-disabled:${request.id}`, admin.jid,
             `${request.code}: el retiro confirmado por el cliente se detuvo porque el modo real está apagado. No se hizo descuento. Revisa la solicitud.`, request.id)
@@ -1289,7 +1358,9 @@ export class FlowService {
         await this.db.transaction(async tx => {
           const updated = await tx.update(requests).set({ status: 'simulated', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
-          if (updated[0].affectedRows === 1) await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, request.id))
+          if (updated[0].affectedRows !== 1) return
+          await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, request.id))
+          await recordRequestEvent(tx, request, { event: 'status_changed', from: 'approved', to: 'simulated', actor: 'system', amount: request.approvedAmount })
         })
         continue
       }
@@ -1299,6 +1370,8 @@ export class FlowService {
         if (!account || !request.hasProof || !validAmount(request.approvedAmount) || request.approvedAmount > 99_999_999) {
           const updated = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+          if (updated[0].affectedRows === 1) await recordRequestEvent(this.db, request, { event: 'status_changed', from: 'approved', to: 'needs_review',
+            actor: 'system', detail: 'recarga detenida: falta cuenta, comprobante o monto válido' })
           if (updated[0].affectedRows === 1 && request.assignedAdminId) {
             await this.queue(`admin:recharge-invalid:${request.id}`, await this.adminJid(request.assignedAdminId),
               `${request.code}: recarga detenida. Falta cuenta vinculada, comprobante o el monto aprobado no cabe en el formulario WebGun. Revisa manualmente.`, request.id)
@@ -1310,6 +1383,8 @@ export class FlowService {
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows !== 1) return false
           await tx.insert(webgunJobs).values({ requestId: request.id })
+          await recordRequestEvent(tx, request, { event: 'status_changed', from: 'approved', to: 'processing', actor: 'system',
+            amount: request.approvedAmount, detail: 'enviada a la plataforma' })
           return true
         })
         continue // Sin aviso intermedio: el cliente recibe solo el resultado.
@@ -1318,8 +1393,10 @@ export class FlowService {
         const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
         if (linked) {
-          await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
+          const stopped = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+          if (stopped[0].affectedRows === 1) await recordRequestEvent(this.db, request, { event: 'status_changed', from: 'approved', to: 'needs_review',
+            actor: 'system', detail: 'el WhatsApp ya tenía cuenta' })
           if (request.assignedAdminId) await this.queue(`admin:already-linked:${request.id}`, await this.adminJid(request.assignedAdminId),
             `${request.code}: este WhatsApp ya está vinculado a la cuenta ${linked.user}. Revisa la solicitud; no se creó otra cuenta.`, request.id)
           continue
@@ -1329,11 +1406,16 @@ export class FlowService {
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows !== 1) return false
           await tx.insert(webgunJobs).values({ requestId: request.id })
+          await recordRequestEvent(tx, request, { event: 'status_changed', from: 'approved', to: 'processing', actor: 'system',
+            amount: request.approvedAmount, detail: 'enviada a la plataforma' })
           return true
         })
         continue // Sin aviso intermedio: el cliente recibe solo el resultado.
       }
-      await this.db.update(requests).set({ status: 'simulated', updatedAt: new Date() }).where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+      const simulated = await this.db.update(requests).set({ status: 'simulated', updatedAt: new Date() })
+        .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
+      if (simulated[0].affectedRows === 1) await recordRequestEvent(this.db, request, { event: 'status_changed', from: 'approved', to: 'simulated',
+        actor: 'system', amount: request.approvedAmount })
     }
     const decided = await this.db.select({ request: requests }).from(requests)
       .leftJoin(outgoingMessages, eq(outgoingMessages.dedupeKey, sql`concat('client:decision:', ${requests.id})`))
@@ -1362,6 +1444,8 @@ export class FlowService {
       const updated = await this.db.update(requests).set({ nextReminderAt: new Date(Date.now() + REMINDER_MS) })
         .where(and(eq(requests.id, request.id), eq(requests.status, request.status), eq(requests.nextReminderAt, request.nextReminderAt)))
       if (updated[0].affectedRows === 1) {
+        await recordRequestEvent(this.db, request, { event: 'reminder_sent', actor: 'system', adminId: request.assignedAdminId,
+          detail: `sin respuesta desde ${Math.round((Date.now() - request.updatedAt.getTime()) / 60_000)} min` })
         await this.queue(`reminder:${request.id}:${scheduled}`, await this.adminJid(request.assignedAdminId),
           request.status === 'awaiting_payout'
             ? `⏰ ${request.code} · Retiro descontado, falta tu «transferido».`

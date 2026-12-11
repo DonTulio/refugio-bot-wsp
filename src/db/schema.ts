@@ -19,8 +19,11 @@ export const auditEvents = mysqlTable('audit_events', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   adminId: varchar('admin_id', { length: 36 }).references(() => admins.id, { onDelete: 'set null' }),
   event: varchar('event', { length: 80 }).notNull(),
+  // Sin clave foránea: la auditoría debe sobrevivir a un vaciado de solicitudes.
+  requestId: varchar('request_id', { length: 36 }),
+  detail: varchar('detail', { length: 500 }),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-}, (table) => [index('audit_events_created_idx').on(table.createdAt)])
+}, (table) => [index('audit_events_created_idx').on(table.createdAt), index('audit_events_request_idx').on(table.requestId)])
 
 export const contacts = mysqlTable('contacts', {
   jid: varchar('jid', { length: 100 }).primaryKey(),
@@ -142,3 +145,46 @@ export const balanceQueries = mysqlTable('balance_queries', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 }, table => [index('balance_queries_status_lease_idx').on(table.status, table.leaseUntil)])
+
+// Línea de tiempo de cada solicitud: creación, cambios de estado y de monto, con quién los hizo.
+// Sin claves foráneas a propósito: el historial se conserva aunque se vacíen solicitudes o contactos.
+export const requestEvents = mysqlTable('request_events', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  requestId: varchar('request_id', { length: 36 }).notNull(),
+  requestCode: varchar('request_code', { length: 12 }),
+  contactJid: varchar('contact_jid', { length: 100 }).notNull(),
+  kind: varchar('kind', { length: 20 }).notNull(),
+  event: varchar('event', { length: 60 }).notNull(),
+  fromStatus: varchar('from_status', { length: 40 }),
+  toStatus: varchar('to_status', { length: 40 }),
+  actor: mysqlEnum('actor', ['client', 'admin', 'worker', 'system']).notNull(),
+  adminId: varchar('admin_id', { length: 36 }),
+  amount: bigint('amount', { mode: 'number' }),
+  detail: varchar('detail', { length: 500 }),
+  createdAt: timestamp('created_at', { fsp: 3 }).notNull().defaultNow(),
+}, table => [
+  index('request_events_request_idx').on(table.requestId, table.createdAt),
+  index('request_events_contact_idx').on(table.contactJid, table.createdAt),
+  index('request_events_created_idx').on(table.createdAt),
+])
+
+// Cada interpretación del modelo (sin el texto del cliente: se enlaza al mensaje entrante).
+export const agentLogs = mysqlTable('agent_logs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  contactJid: varchar('contact_jid', { length: 100 }),
+  incomingMessageId: bigint('incoming_message_id', { mode: 'number' }),
+  classifier: varchar('classifier', { length: 40 }).notNull(),
+  promptVersion: varchar('prompt_version', { length: 10 }).notNull(),
+  model: varchar('model', { length: 60 }).notNull(),
+  stage: varchar('stage', { length: 40 }),
+  action: varchar('action', { length: 40 }),
+  // applied = se ejecutó la orden; reply = respuesta libre; fallback = se usaron las reglas; error = falló el modelo.
+  outcome: mysqlEnum('outcome', ['applied', 'reply', 'fallback', 'error']).notNull(),
+  reason: varchar('reason', { length: 120 }),
+  latencyMs: int('latency_ms'),
+  createdAt: timestamp('created_at', { fsp: 3 }).notNull().defaultNow(),
+}, table => [
+  index('agent_logs_contact_idx').on(table.contactJid, table.createdAt),
+  index('agent_logs_created_idx').on(table.createdAt),
+  index('agent_logs_outcome_idx').on(table.outcome, table.createdAt),
+])

@@ -120,12 +120,12 @@ export function safeClientReply(reply: string | null): string | null {
   return value
 }
 
-export type Plan = { kind: 'reply'; text: string } | { kind: 'canonical'; text: string } | { kind: 'original' }
+export type Plan = { kind: 'reply'; text: string } | { kind: 'canonical'; text: string } | { kind: 'original'; reason: string }
 
 // Traduce la interpretación a lo que el flujo ejecuta. «original» = el flujo usa el texto del cliente con sus reglas.
 export function planFor(result: Understanding, text: string, context: ConversationContext): Plan {
   const allowed = ALLOWED[result.action]
-  if (allowed !== 'any' && !allowed.includes(context.stage)) return { kind: 'original' }
+  if (allowed !== 'any' && !allowed.includes(context.stage)) return { kind: 'original', reason: 'acción no válida en la etapa' }
   const amount = verifiedAmount(result.amount, text)
   switch (result.action) {
     case 'greeting': return { kind: 'canonical', text: 'hola' }
@@ -133,23 +133,24 @@ export function planFor(result: Understanding, text: string, context: Conversati
     case 'start_recharge': return { kind: 'canonical', text: amount ? `quiero recargar ${amount}` : 'quiero recargar' }
     case 'start_withdrawal': return { kind: 'canonical', text: amount ? `quiero retirar ${amount}` : 'quiero retirar' }
     case 'check_balance':
-      return context.linked && context.stage === 'none' ? { kind: 'canonical', text: 'quiero retirar' } : { kind: 'original' }
+      return context.linked && context.stage === 'none' ? { kind: 'canonical', text: 'quiero retirar' }
+        : { kind: 'original', reason: context.linked ? 'saldo con solicitud en curso' : 'saldo sin cuenta' }
     case 'access_link': return { kind: 'canonical', text: 'enlace de acceso' }
     case 'provide_name': {
       const name = verifiedName(result.name, text)
-      return name ? { kind: 'canonical', text: name } : { kind: 'original' }
+      return name ? { kind: 'canonical', text: name } : { kind: 'original', reason: 'nombre no verificado' }
     }
     case 'provide_amount':
-      if (!amount) return { kind: 'original' }
+      if (!amount) return { kind: 'original', reason: 'monto no verificado' }
       return { kind: 'canonical', text: context.stage === 'recharge_review' ? `perdón, son ${amount}` : String(amount) }
-    case 'provide_bank_details': return { kind: 'original' }
+    case 'provide_bank_details': return { kind: 'original', reason: 'datos bancarios: validación por reglas' }
     case 'confirm': return { kind: 'canonical', text: 'sí' }
     case 'cancel':
       return { kind: 'canonical', text: context.stage.startsWith('recharge') ? 'cancelar recarga' : 'cancelar' }
     case 'question':
     case 'other': {
       const reply = safeClientReply(result.reply)
-      return reply ? { kind: 'reply', text: reply } : { kind: 'original' }
+      return reply ? { kind: 'reply', text: reply } : { kind: 'original', reason: result.reply ? 'respuesta bloqueada por seguridad' : 'sin respuesta' }
     }
   }
 }

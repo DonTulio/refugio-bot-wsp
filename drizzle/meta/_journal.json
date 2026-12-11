@@ -64,6 +64,13 @@
       "when": 1796784518464,
       "tag": "0008_customer_name",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "5",
+      "when": 1796962710572,
+      "tag": "0009_audit_logs",
+      "breakpoints": true
     }
   ]
 }

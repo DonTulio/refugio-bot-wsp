@@ -3,6 +3,7 @@ import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, balanceQueries, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { seal, unseal } from '../security/sealed.js'
+import { recordRequestEvent } from '../audit/events.js'
 import { accessText, rechargeDoneMessage, welcomeMessage } from '../flow/access.js'
 import { allowedWithdrawalAmount, withdrawalMinimum } from '../flow/withdrawal.js'
 import { hasDebitedWithdrawal } from '../flow/withdrawal-history.js'
@@ -26,8 +27,10 @@ export class WebgunWorker {
       if (updated[0].affectedRows !== 1) return
       const [request] = await tx.select().from(requests).where(eq(requests.id, requestId)).limit(1)
       if (!request) throw new Error('Solicitud ausente para un trabajo Webgun')
-      await tx.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
+      const reviewed = await tx.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
         .where(and(eq(requests.id, requestId), eq(requests.status, 'processing')))
+      if (reviewed[0].affectedRows === 1) await recordRequestEvent(tx, request, { event: 'status_changed', from: 'processing', to: 'needs_review',
+        actor: 'worker', detail: `sin confirmar en la plataforma: ${errorCode}` })
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-review:${requestId}`,
         requestId, recipientJid: request.contactJid,
         body: `${request.kind === 'withdrawal' ? 'Tu retiro' : request.kind === 'recharge' ? 'Tu recarga' : 'La creación de tu cuenta'} necesita una revisión adicional. Te aviso apenas esté confirmado.` })
@@ -110,6 +113,8 @@ export class WebgunWorker {
       const requestUpdated = await tx.update(requests).set({ status: 'completed', updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud Webgun cambió durante la creación')
+      await recordRequestEvent(tx, request, { event: 'status_changed', from: 'processing', to: 'completed', actor: 'worker', amount: result.amount,
+        detail: `cuenta ${result.user} creada` })
       await tx.insert(webgunAccounts).values({ contactJid: request.contactJid, webgunUser: result.user, requestId: request.id,
         accessUrlSealed: seal(result.accessUrl, this.config.webgunMessageKey!) })
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-created:${request.id}`, requestId: request.id,
@@ -133,6 +138,8 @@ export class WebgunWorker {
       const requestUpdated = await tx.update(requests).set({ status: 'completed', updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante la recarga')
+      await recordRequestEvent(tx, request, { event: 'status_changed', from: 'processing', to: 'completed', actor: 'worker', amount: result.amount,
+        detail: `saldo anterior ${result.previousBalance}` })
       // Tras cada recarga se reenvía el enlace de acceso guardado al crear la cuenta.
       const [account] = await tx.select({ accessUrlSealed: webgunAccounts.accessUrlSealed }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
@@ -164,6 +171,8 @@ export class WebgunWorker {
         nextReminderAt: new Date(Date.now() + 30 * 60_000), updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante el retiro')
+      await recordRequestEvent(tx, request, { event: 'status_changed', from: 'processing', to: 'awaiting_payout', actor: 'worker', amount: result.amount,
+        detail: 'descontado en la plataforma' })
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-withdrawn:${request.id}`, requestId: request.id,
         recipientJid: request.contactJid,
         body: `Descontamos $${result.amount.toLocaleString('es-CL')} de tu cuenta. Te aviso cuando la transferencia esté hecha.` })
@@ -178,6 +187,8 @@ export class WebgunWorker {
       if (jobUpdated[0].affectedRows !== 1) return
       await tx.update(requests).set({ status: 'insufficient_funds', updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
+      await recordRequestEvent(tx, request, { event: 'status_changed', from: 'processing', to: 'insufficient_funds', actor: 'worker',
+        amount: request.approvedAmount, detail: 'saldo insuficiente: sin descuento' })
       await tx.delete(withdrawalLocks).where(eq(withdrawalLocks.requestId, request.id))
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:withdrawal-insufficient:${request.id}`,
         requestId: request.id, recipientJid: request.contactJid,
