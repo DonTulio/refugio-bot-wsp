@@ -1,8 +1,9 @@
 import { and, asc, eq, inArray, isNotNull, lt, lte, or } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, balanceQueries, contacts, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
-import { seal } from '../security/sealed.js'
+import { admins, balanceQueries, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
+import { seal, unseal } from '../security/sealed.js'
+import { accessText, rechargeDoneMessage, welcomeMessage } from '../flow/access.js'
 import { allowedWithdrawalAmount, withdrawalMinimum } from '../flow/withdrawal.js'
 import { hasDebitedWithdrawal } from '../flow/withdrawal-history.js'
 import { createWebgunAccount, readWebgunBalance, rechargeWebgunAccount, withdrawWebgunFunds, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
@@ -101,10 +102,7 @@ export class WebgunWorker {
   }
 
   private async complete(request: Request, result: RegistrationResult): Promise<void> {
-    const [contact] = await this.db.select({ customerName: contacts.customerName }).from(contacts)
-      .where(eq(contacts.jid, request.contactJid)).limit(1)
-    const name = contact?.customerName ? `, ${contact.customerName}` : ''
-    const message = `¡Bienvenido${name} a Entretenimiento El Refugio! 🎉 Tu cuenta está lista y tienes $${result.amount.toLocaleString('es-CL')} de bienvenida.\nUsuario: ${result.user}\nContraseña: ${result.password}\nAcceso directo: ${result.accessUrl}\nGuarda estos datos: son tus credenciales para volver a entrar.`
+    const message = welcomeMessage(result)
     await this.db.transaction(async tx => {
       const jobUpdated = await tx.update(webgunJobs).set({ status: 'done', leaseUntil: null, errorCode: null,
         updatedAt: new Date() }).where(and(eq(webgunJobs.requestId, request.id), eq(webgunJobs.status, 'submitting')))
@@ -135,9 +133,18 @@ export class WebgunWorker {
       const requestUpdated = await tx.update(requests).set({ status: 'completed', updatedAt: new Date() })
         .where(and(eq(requests.id, request.id), eq(requests.status, 'processing')))
       if (requestUpdated[0].affectedRows !== 1) throw new Error('Estado de solicitud WebGun cambió durante la recarga')
+      // Tras cada recarga se reenvía el enlace de acceso guardado al crear la cuenta.
+      const [account] = await tx.select({ accessUrlSealed: webgunAccounts.accessUrlSealed }).from(webgunAccounts)
+        .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
+      const key = this.config.webgunMessageKey
+      let url: string | null = null
+      if (account?.accessUrlSealed && key) { try { url = unseal(account.accessUrlSealed, key) } catch { url = null } }
+      const done = rechargeDoneMessage(result.amount, result.user, accessText(url, this.config.webgunAccessOrigin, result.user))
       await tx.insert(outgoingMessages).values({ dedupeKey: `client:webgun-recharged:${request.id}`, requestId: request.id,
-        recipientJid: request.contactJid,
-        body: `✅ ¡Listo! Cargamos $${result.amount.toLocaleString('es-CL')} en tu cuenta ${result.user}.` })
+        recipientJid: request.contactJid, body: done.plain,
+        encryptedBody: done.secret && key ? seal(done.secret, key) : null })
+      if (account) await tx.update(webgunAccounts).set({ accessSentAt: new Date() })
+        .where(eq(webgunAccounts.contactJid, request.contactJid))
       if (request.assignedAdminId) {
         const [admin] = await tx.select({ jid: admins.whatsappJid }).from(admins)
           .where(eq(admins.id, request.assignedAdminId)).limit(1)

@@ -9,6 +9,7 @@ import { seal, unseal } from '../security/sealed.js'
 import { operationAllowed } from '../webgun/scope.js'
 import { allowedWithdrawalAmount, clientWithdrawalDecision, FIRST_WITHDRAWAL_MINIMUM, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination, withdrawalMinimum } from './withdrawal.js'
 import { hasDebitedWithdrawal } from './withdrawal-history.js'
+import { accessText } from './access.js'
 import { acceptsInvitation, accessLinkDue, asksForAccess, batchReady, combineMessages, customerNameFrom, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, mentionsPlaying, type Incoming } from './conversation.js'
 import { correctedProofDecisionAllowed, latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
@@ -210,16 +211,15 @@ export class FlowService {
     if (account?.accessUrlSealed && this.config.webgunMessageKey) {
       try { url = unseal(account.accessUrlSealed, this.config.webgunMessageKey) } catch { url = null }
     }
-    if (url) return { plain: 'Para entrar a jugar usa tu enlace de acceso: [enlace de acceso]',
-      secret: `Para entrar a jugar usa tu enlace de acceso: ${url}` }
-    return { plain: `Para entrar a jugar ve a ${this.config.webgunAccessOrigin} con tu usuario ${user}.`, secret: null }
+    return accessText(url, this.config.webgunAccessOrigin, user)
   }
 
-  private async queueWithAccess(key: string, jid: string, body: string, access: { plain: string; secret: string | null } | null) {
-    if (!access) return this.queue(key, jid, body)
-    if (!access.secret || !this.config.webgunMessageKey) return this.queue(key, jid, `${body}\n${access.plain}`)
+  private async queueWithAccess(key: string, jid: string, body: string, access: { plain: string; secret: string | null } | null,
+    requestId?: string) {
+    if (!access) return this.queue(key, jid, body, requestId)
+    if (!access.secret || !this.config.webgunMessageKey) return this.queue(key, jid, `${body}\n${access.plain}`, requestId)
     try {
-      await this.db.insert(outgoingMessages).values({ dedupeKey: key, recipientJid: jid, body: `${body}\n${access.plain}`.slice(0, 4000),
+      await this.db.insert(outgoingMessages).values({ dedupeKey: key, requestId, recipientJid: jid, body: `${body}\n${access.plain}`.slice(0, 4000),
         encryptedBody: seal(`${body}\n${access.secret}`, this.config.webgunMessageKey) })
     } catch (error) { if (!duplicate(error)) throw error }
   }
@@ -1295,8 +1295,13 @@ export class FlowService {
       .where(and(inArray(requests.status, ['simulated', 'rejected']), isNull(outgoingMessages.id))).limit(100)
     for (const { request } of decided) {
       if (request.status === 'simulated') {
-        await this.queue(`client:decision:${request.id}`, request.contactJid,
-          `✅ Aprobado por ${money(request.approvedAmount)}. (Simulación: no se aplicó en la plataforma.)`, request.id)
+        const body = `✅ Aprobado por ${money(request.approvedAmount)}. (Simulación: no se aplicó en la plataforma.)`
+        const [linked] = request.kind === 'recharge' ? await this.db.select({ user: webgunAccounts.webgunUser })
+          .from(webgunAccounts).where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1) : []
+        // Igual que una recarga real: después de cada recarga va el enlace de acceso.
+        if (linked) await this.queueWithAccess(`client:decision:${request.id}`, request.contactJid, body,
+          await this.accessLine(request.contactJid, linked.user, true), request.id)
+        else await this.queue(`client:decision:${request.id}`, request.contactJid, body, request.id)
       } else {
         const reason = await this.agent.rejectionMessage(request.adminReason ?? '')
         await this.queue(`client:decision:${request.id}`, request.contactJid, reason, request.id)
