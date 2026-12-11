@@ -1,7 +1,8 @@
 import OpenAI from 'openai'
 import { z } from 'zod'
 import type { AppConfig } from '../config.js'
-import { ADMIN_DECISION_PROMPT, ADMIN_DECISION_PROMPT_VERSION, BLOCKED_REPLY_PROMPT, BLOCKED_REPLY_PROMPT_VERSION, CLIENT_HELP_PROMPT, CLIENT_HELP_PROMPT_VERSION, CLIENT_INTENT_PROMPT, CLIENT_INTENT_PROMPT_VERSION } from './prompts.js'
+import { ADMIN_DECISION_PROMPT, ADMIN_DECISION_PROMPT_VERSION, BLOCKED_REPLY_PROMPT, BLOCKED_REPLY_PROMPT_VERSION, CLIENT_HELP_PROMPT, CLIENT_HELP_PROMPT_VERSION, CLIENT_INTENT_PROMPT, CLIENT_INTENT_PROMPT_VERSION, CLIENT_UNDERSTAND_PROMPT, CLIENT_UNDERSTAND_PROMPT_VERSION } from './prompts.js'
+import { understandInput, understandResult, understandSchema, type ConversationContext, type Understanding } from './understand.js'
 
 export type ClientIntent = { kind: 'registration' | 'recharge' | 'withdrawal' | 'other'; amount: number | null }
 export type AdminIntent = { decision: 'approve' | 'reject' | 'unclear'; amount: number | null; reason: string }
@@ -316,6 +317,23 @@ export class IntentAgent {
       if (!/[.!?]$/.test(intro.trim())) return fallback
       return `${intro.trim()} ${context.nextAction}`
     } catch (error) { logModelError('client_help', error); return fallback }
+  }
+
+  get hasModel(): boolean { return !!this.client }
+
+  // Modelo primero: interpreta el mensaje con estado e historial. null = sin modelo o error (el flujo usa sus reglas).
+  async understandClient(text: string, context: ConversationContext): Promise<Understanding | null> {
+    if (!this.client) return null
+    logVersion('client_understand', CLIENT_UNDERSTAND_PROMPT_VERSION)
+    try {
+      const response = await this.client.responses.create({ model: this.config.openaiModel, store: false,
+        reasoning: { effort: 'none' }, temperature: 0, max_output_tokens: 220,
+        instructions: CLIENT_UNDERSTAND_PROMPT, input: understandInput(text, context),
+        text: { format: { type: 'json_schema', name: 'client_understand', strict: true, schema: understandSchema } } })
+      const parsed = understandResult.parse(JSON.parse(response.output_text))
+      console.info('agent.understanding', { action: parsed.action, stage: context.stage })
+      return parsed
+    } catch (error) { logModelError('client_understand', error); return null }
   }
 
   async helpMessage(text: string): Promise<string> {

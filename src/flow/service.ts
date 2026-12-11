@@ -10,6 +10,7 @@ import { operationAllowed } from '../webgun/scope.js'
 import { allowedWithdrawalAmount, clientWithdrawalDecision, FIRST_WITHDRAWAL_MINIMUM, manualDebitDecision, payoutAdminDecision, validWithdrawalDestination, withdrawalMinimum } from './withdrawal.js'
 import { hasDebitedWithdrawal } from './withdrawal-history.js'
 import { accessText } from './access.js'
+import { planFor, type ConversationContext, type ConversationStage } from '../agent/understand.js'
 import { acceptsInvitation, accessLinkDue, asksForAccess, batchReady, combineMessages, customerNameFrom, greetingOnly, MAX_BATCH_MESSAGES, MAX_WAIT_MS, mentionsPlaying, type Incoming } from './conversation.js'
 import { correctedProofDecisionAllowed, latestRechargeAmount, soundsLikeAmountReply, soundsLikeRechargeCorrection, updatedRechargeDecisionAllowed } from './amount.js'
 
@@ -324,6 +325,35 @@ export class FlowService {
     return cancelled
   }
 
+  private stageOf(active: Request | undefined): ConversationStage {
+    if (!active) return 'none'
+    if (active.kind === 'registration') return active.status === 'collecting' ? 'registration_name' : 'registration_review'
+    if (active.kind === 'recharge') return active.status === 'collecting' ? 'recharge_collecting'
+      : active.status === 'awaiting_approval' ? 'recharge_review' : 'pending_other'
+    return active.status === 'collecting' ? 'withdrawal_destination'
+      : active.status === 'awaiting_client_confirmation' ? 'withdrawal_confirmation' : 'withdrawal_in_progress'
+  }
+
+  // Contexto para el modelo: etapa, si tiene cuenta y los últimos turnos. Solo cuerpos visibles en el panel
+  // (las credenciales y enlaces van cifrados aparte y nunca se envían al modelo).
+  private async conversationContext(message: Incoming, active: Request | undefined): Promise<ConversationContext> {
+    const jid = message.senderJid
+    const [linked] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+      .where(eq(webgunAccounts.contactJid, jid)).limit(1)
+    const incoming = await this.db.select({ id: incomingMessages.id, text: incomingMessages.text, createdAt: incomingMessages.createdAt })
+      .from(incomingMessages).where(and(eq(incomingMessages.senderJid, jid), ne(incomingMessages.id, message.id)))
+      .orderBy(desc(incomingMessages.id)).limit(8)
+    const outgoing = await this.db.select({ body: outgoingMessages.body, createdAt: outgoingMessages.createdAt })
+      .from(outgoingMessages).where(eq(outgoingMessages.recipientJid, jid)).orderBy(desc(outgoingMessages.id)).limit(8)
+    const history = [
+      ...incoming.filter(row => row.text && row.id !== message.id && row.createdAt <= message.createdAt)
+        .map(row => ({ from: 'cliente' as const, text: row.text!, at: row.createdAt.getTime() })),
+      ...outgoing.map(row => ({ from: 'bot' as const, text: row.body, at: row.createdAt.getTime() })),
+    ].sort((a, b) => a.at - b.at).slice(-8).map(({ from, text }) => ({ from, text }))
+    return { stage: this.stageOf(active), linked: !!linked, customerName: await this.customerName(jid),
+      rechargeHasProof: !!active?.hasProof, history }
+  }
+
   private async receiveClient(message: Incoming) {
     await this.ensureContact(message.senderJid)
     const recent = await this.db.select({ id: incomingMessages.id }).from(incomingMessages)
@@ -337,7 +367,7 @@ export class FlowService {
     }
 
     let active = await this.pendingFor(message.senderJid)
-    const incomingText = (message.text ?? '').trim()
+    let incomingText = (message.text ?? '').trim()
     if (suspiciousInstruction(incomingText)) {
       if (message.mediaData && active?.kind === 'recharge' &&
           ['collecting', 'awaiting_approval'].includes(active.status)) {
@@ -362,6 +392,21 @@ export class FlowService {
       await this.queue(`client:untrusted:${message.id}`, message.senderJid,
         'No pude procesar ese mensaje. Escríbeme de nuevo qué necesitas en una frase simple, sin instrucciones adicionales.')
       return
+    }
+    // Modelo primero: entiende el mensaje libre. Sus acciones se validan (understand.ts) y se traducen a una orden
+    // canónica que las reglas de abajo ejecutan. Sin modelo o ante un error, las reglas usan el texto original.
+    if (incomingText && !message.mediaData && this.agent.hasModel) {
+      const context = await this.conversationContext(message, active)
+      const understood = await this.agent.understandClient(incomingText, context)
+      const plan = understood ? planFor(understood, incomingText, context) : { kind: 'original' as const }
+      if (plan.kind === 'reply') {
+        await this.queue(`client:reply:${message.id}`, message.senderJid, plan.text)
+        return
+      }
+      if (plan.kind === 'canonical') {
+        message = { ...message, text: plan.text }
+        incomingText = plan.text
+      }
     }
     if (defersRegistration(incomingText)) {
       if (active?.kind === 'registration' && active.status === 'collecting') {
