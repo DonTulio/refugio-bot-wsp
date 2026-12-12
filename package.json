@@ -17,6 +17,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "admin:create": "tsx src/scripts/create-admin.ts",
+    "admin:ocultar": "tsx src/scripts/hide-admin.ts",
     "evolution:webhook": "node --env-file=.env.evolution dist/scripts/configure-evolution-webhook.js",
     "test": "tsx --test tests/*.test.ts",
     "check": "npm run build",

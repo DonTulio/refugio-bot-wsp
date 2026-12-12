@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
 import { admins, balanceQueries, contacts, incomingMessages, outgoingMessages, pendingRechargeProofs, requests, transferSettings, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
@@ -1209,7 +1209,7 @@ export class FlowService {
   }
 
   private async processIncoming(message: Incoming) {
-    const [admin] = await this.db.select({ id: admins.id }).from(admins).where(eq(admins.whatsappJid, message.senderJid)).limit(1)
+    const [admin] = await this.db.select({ id: admins.id }).from(admins).where(and(eq(admins.whatsappJid, message.senderJid), eq(admins.active, true))).limit(1)
     if (admin) await this.receiveAdmin(message, admin.id)
     else await this.receiveClient(message)
   }
@@ -1217,7 +1217,7 @@ export class FlowService {
   private async claimIncoming(): Promise<Incoming[] | null> {
     const now = new Date()
     const eligible = or(eq(incomingMessages.status, 'pending'), and(eq(incomingMessages.status, 'processing'), lt(incomingMessages.leaseUntil, now)))
-    const adminRows = await this.db.select({ jid: admins.whatsappJid }).from(admins)
+    const adminRows = await this.db.select({ jid: admins.whatsappJid }).from(admins).where(eq(admins.active, true))
     const adminJids = adminRows.map(row => row.jid).filter((jid): jid is string => !!jid)
     const [adminMessage] = adminJids.length ? await this.db.select().from(incomingMessages)
       .where(and(eligible, inArray(incomingMessages.senderJid, adminJids))).orderBy(asc(incomingMessages.id)).limit(1) : []
@@ -1276,7 +1276,7 @@ export class FlowService {
   }
 
   private async assignAndNotify() {
-    const available = await this.db.select({ id: admins.id, jid: admins.whatsappJid }).from(admins)
+    const available = await this.db.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(eq(admins.active, true))
     const connected = available.filter((admin): admin is { id: string; jid: string } => !!admin.jid)
     if (!connected.length) return
     const allPending = await this.db.select({ id: requests.id, assignedAdminId: requests.assignedAdminId }).from(requests)
@@ -1348,7 +1348,7 @@ export class FlowService {
         if (updated[0].affectedRows === 1) {
           await recordRequestEvent(this.db, request, { event: 'status_changed', from: 'approved', to: 'needs_review', actor: 'system',
             detail: 'retiro real desactivado' })
-          const [admin] = await this.db.select({ jid: admins.whatsappJid }).from(admins).limit(1)
+          const [admin] = await this.db.select({ jid: admins.whatsappJid }).from(admins).where(and(eq(admins.active, true), isNotNull(admins.whatsappJid))).limit(1)
           if (admin?.jid) await this.queue(`admin:withdrawal-disabled:${request.id}`, admin.jid,
             `${request.code}: el retiro confirmado por el cliente se detuvo porque el modo real está apagado. No se hizo descuento. Revisa la solicitud.`, request.id)
         }

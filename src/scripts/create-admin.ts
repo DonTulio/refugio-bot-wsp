@@ -7,12 +7,22 @@ import { createDatabase } from '../db/client.js'
 import { admins } from '../db/schema.js'
 import { hashPassword } from '../auth/crypto.js'
 
-const username = process.argv[2]?.trim()
+// Uso: npm run admin:create -- usuario [número] [--oculto] [--operador]
+//   --oculto   usuario de soporte (por ejemplo qa_admin): no aparece en el panel ni puede ser editado por otros.
+//   --operador rol operador en lugar de administrador.
+const flags = new Set(process.argv.slice(2).filter(arg => arg.startsWith('--')))
+const args = process.argv.slice(2).filter(arg => !arg.startsWith('--'))
+const unknown = [...flags].filter(flag => !['--oculto', '--operador'].includes(flag))
+if (unknown.length) throw new Error(`Opción desconocida: ${unknown.join(', ')}`)
+const hidden = flags.has('--oculto')
+const role = flags.has('--operador') ? 'operator' as const : 'admin' as const
+if (hidden && role !== 'admin') throw new Error('Un usuario oculto debe ser administrador')
+const username = args[0]?.trim()
 if (!username || !/^[a-zA-Z0-9._-]{3,80}$/.test(username)) {
-  throw new Error('Uso: npm run admin:create -- nombre_usuario (3-80 caracteres: letras, números, punto, guion)')
+  throw new Error('Uso: npm run admin:create -- nombre_usuario [número] [--oculto] [--operador] (3-80 caracteres: letras, números, punto, guion)')
 }
 if (!process.stdin.isTTY) throw new Error('Este comando requiere una terminal para ingresar la contraseña')
-const phone = (process.argv[3] ?? process.env.INITIAL_ADMIN_WHATSAPP)?.trim()
+const phone = (args[1] ?? process.env.INITIAL_ADMIN_WHATSAPP)?.trim()
 const whatsappJid = phone ? /^\d{8,20}$/.test(phone) ? `${phone}@s.whatsapp.net` : phone : undefined
 if (whatsappJid && !/^\d{5,20}@(s\.whatsapp\.net|lid)$/.test(whatsappJid)) {
   throw new Error('INITIAL_ADMIN_WHATSAPP debe ser un número con código de país o un ID de WhatsApp válido')
@@ -30,8 +40,8 @@ const { db, pool } = createDatabase(loadConfig())
 try {
   const [existing] = await db.select({ id: admins.id }).from(admins).where(eq(admins.username, username)).limit(1)
   if (existing) throw new Error('Ya existe un administrador con ese nombre')
-  await db.insert(admins).values({ id: randomUUID(), username, whatsappJid, passwordHash: await hashPassword(password) })
-  process.stdout.write(`Administrador ${username} creado${whatsappJid ? ' y vinculado a WhatsApp' : ''}.\n`)
+  await db.insert(admins).values({ id: randomUUID(), username, whatsappJid, role, hidden, passwordHash: await hashPassword(password) })
+  process.stdout.write(`${role === 'admin' ? 'Administrador' : 'Operador'} ${username} creado${hidden ? ' (oculto)' : ''}${whatsappJid ? ' y vinculado a WhatsApp' : ''}.\n`)
 } finally {
   await pool.end()
 }

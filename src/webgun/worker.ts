@@ -36,7 +36,7 @@ export class WebgunWorker {
         body: `${request.kind === 'withdrawal' ? 'Tu retiro' : request.kind === 'recharge' ? 'Tu recarga' : 'La creación de tu cuenta'} necesita una revisión adicional. Te aviso apenas esté confirmado.` })
       const [admin] = request.assignedAdminId
         ? await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(eq(admins.id, request.assignedAdminId)).limit(1)
-        : await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(isNotNull(admins.whatsappJid)).limit(1)
+        : await tx.select({ id: admins.id, jid: admins.whatsappJid }).from(admins).where(and(isNotNull(admins.whatsappJid), eq(admins.active, true))).limit(1)
       if (admin?.jid) {
         if (!request.assignedAdminId) await tx.update(requests).set({ assignedAdminId: admin.id }).where(eq(requests.id, requestId))
         await tx.insert(outgoingMessages).values({ dedupeKey: `admin:webgun-review:${requestId}`,

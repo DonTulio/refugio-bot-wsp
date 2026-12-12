@@ -2,8 +2,9 @@
 import { reactive } from 'vue'
 import type { RequestSummary } from './thread'
 
-export type Session = { username: string; csrfToken: string }
-export type AdminInfo = { username: string; whatsappJid: string | null; whatsappMode: string
+export type Role = 'admin' | 'operator'
+export type Session = { username: string; displayName: string | null; role: Role; csrfToken: string }
+export type AdminInfo = { username: string; displayName: string | null; role: Role; whatsappJid: string | null; whatsappMode: string
   webgunRegistrationMode: string; webgunRegistrationRestricted: boolean
   webgunRechargeMode: string; webgunRechargeRestricted: boolean
   webgunWithdrawalMode: string; webgunWithdrawalRestricted: boolean
@@ -35,6 +36,8 @@ export async function refresh(): Promise<void> {
     if (me.status === 401) { clearSession(); return }
     if (!me.ok || !requests.ok || !contacts.ok) throw new Error('No se pudo actualizar el panel')
     store.admin = await me.json() as AdminInfo
+    // El rol y el nombre pueden cambiar mientras la sesión está abierta.
+    if (store.session) { store.session.role = store.admin.role; store.session.displayName = store.admin.displayName }
     store.requests = (await requests.json() as { requests: RequestRow[] }).requests
     store.contacts = (await contacts.json() as { contacts: ContactRow[] }).contacts
     store.tick++
@@ -89,6 +92,10 @@ export async function login(username: string, password: string): Promise<void> {
 export async function logout(): Promise<void> {
   await act(async () => { await post('/api/auth/logout'); clearSession() })
 }
+
+export const isAdmin = () => store.session?.role === 'admin'
+export const roleLabel = (role: Role | undefined) => role === 'operator' ? 'Operador' : 'Administrador'
+export const displayName = () => store.session?.displayName || store.session?.username || ''
 
 export function message(cause: unknown): string { return cause instanceof Error ? cause.message : 'Error de conexión' }
 export function money(value: number | null | undefined): string {

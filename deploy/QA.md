@@ -78,7 +78,16 @@ docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -
 Crea un administrador con contraseña interactiva y vincula su número de WhatsApp, sustituyendo el número de ejemplo:
 
 ```sh
-docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps -it app node dist/scripts/create-admin.js qa_admin 56912345678
+docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps -it app node dist/scripts/create-admin.js qa_admin 56912345678 --oculto
+```
+
+`--oculto` crea un usuario de soporte: puede ingresar y es administrador, pero no aparece en la lista de usuarios del panel, nadie más puede editarlo y en la auditoría figura como «Soporte». Sin `--oculto` se crea un administrador visible; con `--operador`, un operador. El resto de los usuarios se crea desde el panel (**Usuarios**).
+
+Para ocultar un usuario que ya existe (por ejemplo el `qa_admin` creado antes de esta opción), o volver a mostrarlo:
+
+```sh
+docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps app node dist/scripts/hide-admin.js qa_admin
+docker compose --env-file .env.qa --env-file .env.evolution -f compose.qa.yaml -f compose.evolution.yaml run --rm --no-deps app node dist/scripts/hide-admin.js qa_admin --mostrar
 ```
 
 Arranca la app y configura el webhook interno:

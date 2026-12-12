@@ -71,6 +71,13 @@
       "when": 1796962710572,
       "tag": "0009_audit_logs",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "5",
+      "when": 1797046923501,
+      "tag": "0010_admin_roles",
+      "breakpoints": true
     }
   ]
 }

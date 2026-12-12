@@ -9,6 +9,8 @@ import { admins, adminSessions, agentLogs, auditEvents, contacts, incomingMessag
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
 import { FlowService } from '../flow/service.js'
 import { recordAdminAudit } from '../audit/events.js'
+import { actorName, type Role } from '../auth/users.js'
+import { registerUserRoutes } from './users.js'
 import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
@@ -69,19 +71,26 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const [session] = await db.select().from(adminSessions)
       .where(and(eq(adminSessions.tokenHash, tokenHash(token)), gt(adminSessions.expiresAt, new Date()))).limit(1)
     if (!session) return null
-    const [admin] = await db.select({ id: admins.id, username: admins.username }).from(admins)
-      .where(eq(admins.id, session.adminId)).limit(1)
+    const [admin] = await db.select({ id: admins.id, username: admins.username, displayName: admins.displayName,
+      role: admins.role, hidden: admins.hidden }).from(admins)
+      .where(and(eq(admins.id, session.adminId), eq(admins.active, true))).limit(1)
     return admin ? { admin, token } : null
   }
 
-  async function adminAccess(request: FastifyRequest, reply: FastifyReply, mutation = false) {
+  // Acceso al panel: sesión válida y usuario activo; en cambios, token CSRF; en acciones de administración, rol admin.
+  async function adminAccess(request: FastifyRequest, reply: FastifyReply, mutation = false, adminOnly = false) {
     const session = await currentSession(request.headers.cookie)
     if (!session) { reply.code(401).send({ error: 'No autenticado' }); return null }
     if (mutation && request.headers['x-csrf-token'] !== csrfToken(config.sessionSecret, session.token)) {
       reply.code(403).send({ error: 'Solicitud no autorizada' }); return null
     }
+    if (adminOnly && session.admin.role !== 'admin') {
+      reply.code(403).send({ error: 'Solo un administrador puede hacer esto' }); return null
+    }
     return session.admin
   }
+  const sessionInfo = (admin: { username: string; displayName: string | null; role: Role }, token: string) =>
+    ({ username: admin.username, displayName: admin.displayName, role: admin.role, csrfToken: csrfToken(config.sessionSecret, token) })
 
   app.post<{ Body: { username?: unknown; password?: unknown } }>('/api/auth/login', {
     schema: { body: { type: 'object', required: ['username', 'password'], additionalProperties: false,
@@ -95,7 +104,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const password = String(request.body.password)
     const [admin] = await db.select().from(admins).where(eq(admins.username, username)).limit(1)
     const valid = await verifyPassword(password, admin?.passwordHash ?? DUMMY_HASH)
-    if (!admin || !valid) {
+    if (!admin || !valid || !admin.active) {
       attempts.set(key, { count: (attempt?.until ?? 0) > now ? attempt!.count + 1 : 1, until: now + 15 * 60 * 1000 })
       if (attempts.size > 5000) attempts.clear()
       await recordAdminAudit(db, { adminId: admin?.id ?? null, event: 'admin.login_failed',
@@ -105,15 +114,16 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     attempts.delete(key)
     const token = newSessionToken()
     await db.insert(adminSessions).values({ tokenHash: tokenHash(token), adminId: admin.id, expiresAt: new Date(now + SESSION_MS) })
+    await db.update(admins).set({ lastLoginAt: new Date() }).where(eq(admins.id, admin.id))
     await recordAdminAudit(db, { adminId: admin.id, event: 'admin.login' })
     reply.header('Set-Cookie', sessionCookie(token, config.nodeEnv === 'production', SESSION_MS / 1000))
-    return { username: admin.username, csrfToken: csrfToken(config.sessionSecret, token) }
+    return sessionInfo(admin, token)
   })
 
   app.get('/api/auth/session', async (request, reply) => {
     const session = await currentSession(request.headers.cookie)
     if (!session) return reply.code(401).send({ error: 'No autenticado' })
-    return { username: session.admin.username, csrfToken: csrfToken(config.sessionSecret, session.token) }
+    return sessionInfo(session.admin, session.token)
   })
 
   app.post('/api/auth/logout', async (request, reply) => {
@@ -211,18 +221,23 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const eventsWhere = requestId ? eq(requestEvents.requestId, requestId) : jid ? eq(requestEvents.contactJid, jid) : undefined
     const events = await db.select({ id: requestEvents.id, requestId: requestEvents.requestId, requestCode: requestEvents.requestCode,
       contactJid: requestEvents.contactJid, kind: requestEvents.kind, event: requestEvents.event, fromStatus: requestEvents.fromStatus,
-      toStatus: requestEvents.toStatus, actor: requestEvents.actor, admin: admins.username, amount: requestEvents.amount,
+      toStatus: requestEvents.toStatus, actor: requestEvents.actor, adminUsername: admins.username, adminDisplayName: admins.displayName,
+      adminHidden: admins.hidden, amount: requestEvents.amount,
       detail: requestEvents.detail, createdAt: requestEvents.createdAt })
       .from(requestEvents).leftJoin(admins, eq(admins.id, requestEvents.adminId))
       .where(eventsWhere).orderBy(desc(requestEvents.id)).limit(limit)
     const agent = requestId ? [] : await db.select().from(agentLogs)
       .where(jid ? eq(agentLogs.contactJid, jid) : undefined).orderBy(desc(agentLogs.id)).limit(limit)
     // Acciones del panel: las de una solicitud, o todas en la vista general (no se filtran por contacto).
-    const audit = jid && !requestId ? [] : await db.select({ id: auditEvents.id, admin: admins.username, event: auditEvents.event,
+    const audit = jid && !requestId ? [] : await db.select({ id: auditEvents.id, adminUsername: admins.username,
+      adminDisplayName: admins.displayName, adminHidden: admins.hidden, event: auditEvents.event,
       requestId: auditEvents.requestId, detail: auditEvents.detail, createdAt: auditEvents.createdAt })
       .from(auditEvents).leftJoin(admins, eq(admins.id, auditEvents.adminId))
       .where(requestId ? eq(auditEvents.requestId, requestId) : undefined).orderBy(desc(auditEvents.id)).limit(limit)
-    return { events, agent, audit }
+    const named = <T extends { adminUsername: string | null; adminDisplayName: string | null; adminHidden: boolean | null }>(rows: T[]) =>
+      rows.map(({ adminUsername, adminDisplayName, adminHidden, ...row }) =>
+        ({ ...row, admin: actorName({ username: adminUsername, displayName: adminDisplayName, hidden: adminHidden }) }))
+    return { events: named(events), agent, audit: named(audit) }
   })
 
   app.get('/api/admin/settings/recharge', async (request, reply) => {
@@ -236,7 +251,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     schema: { body: { type: 'object', required: ['instructions'], additionalProperties: false,
       properties: { instructions: { type: 'string', maxLength: 2000 } } } },
   }, async (request, reply) => {
-    const admin = await adminAccess(request, reply, true)
+    const admin = await adminAccess(request, reply, true, true)
     if (!admin) return
     const instructions = request.body.instructions.trim()
     await db.insert(transferSettings).values({ id: 1, instructions })
@@ -269,7 +284,8 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
   app.get('/api/admin/me', async (request, reply) => {
     const admin = await adminAccess(request, reply)
     if (!admin) return
-    const [record] = await db.select({ username: admins.username, whatsappJid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
+    const [record] = await db.select({ username: admins.username, displayName: admins.displayName, role: admins.role,
+      whatsappJid: admins.whatsappJid }).from(admins).where(eq(admins.id, admin.id)).limit(1)
     return { ...record, whatsappMode: config.whatsappMode, webgunRegistrationMode: config.webgunRegistrationMode,
       webgunRegistrationRestricted: config.webgunRegistrationAllowlist.length > 0,
       webgunRechargeMode: config.webgunRechargeMode, webgunRechargeRestricted: config.webgunRechargeAllowlist.length > 0,
@@ -284,7 +300,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
         mediaData: { type: 'string', maxLength: 3_000_000 }, mediaMime: { type: 'string', maxLength: 100 },
         quotedMessageId: { type: 'string', maxLength: 160 } } } },
   }, async (request, reply) => {
-    const simulator = await adminAccess(request, reply, true)
+    const simulator = await adminAccess(request, reply, true, true)
     if (!simulator) return
     if (config.whatsappMode !== 'mock' || config.nodeEnv === 'production') return reply.code(404).send({ error: 'Disponible solo en simulación local' })
     const raw = request.body.sender.trim()
@@ -297,6 +313,8 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     await flow.tick()
     return { accepted: true }
   })
+
+  registerUserRoutes(app, db, adminAccess)
 
   let timer: NodeJS.Timeout | undefined
   app.addHook('onReady', async () => {

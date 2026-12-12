@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import Icon from './components/Icon.vue'
 import type { IconName } from './icons'
-import { login, logout, message, operationStatus, start, store } from './store'
+import { displayName, isAdmin, login, logout, message, operationStatus, roleLabel, start, store } from './store'
 
 const route = useRoute()
+const router = useRouter()
 const menuOpen = ref(false)
 const username = ref(''), password = ref(''), loginError = ref(''), loggingIn = ref(false)
 
-type NavItem = { to: string; label: string; icon: IconName; badge?: () => number }
+type NavItem = { to: string; label: string; icon: IconName; badge?: () => number; adminOnly?: boolean }
 const pendingCount = () => store.requests.filter(item => ['awaiting_approval', 'needs_review', 'awaiting_payout'].includes(item.status)).length
 const nav: NavItem[] = [
   { to: '/', label: 'Inicio', icon: 'house' },
@@ -17,11 +18,17 @@ const nav: NavItem[] = [
   { to: '/chats', label: 'Chats', icon: 'chats-circle' },
   { to: '/contactos', label: 'Contactos', icon: 'address-book' },
   { to: '/auditoria', label: 'Auditoría', icon: 'scroll' },
-  { to: '/configuracion', label: 'Configuración', icon: 'gear-six' },
+  { to: '/usuarios', label: 'Usuarios', icon: 'users-three', adminOnly: true },
+  { to: '/configuracion', label: 'Configuración', icon: 'gear-six', adminOnly: true },
 ]
+const visibleNav = computed(() => nav.filter(item => !item.adminOnly || isAdmin()))
 const status = computed(() => operationStatus(store.admin))
 const active = (to: string) => to === '/' ? route.path === '/' : route.path.startsWith(to)
 watch(() => route.fullPath, () => { menuOpen.value = false; store.notice = '' })
+// Si la sesión resulta ser de un operador (o le quitan el rol), sale de las páginas de administración.
+watch(() => [store.session?.role, route.meta.adminOnly], () => {
+  if (route.meta.adminOnly && store.session && !isAdmin()) void router.replace('/')
+})
 
 // Instalación como aplicación (PWA): el navegador avisa cuando se puede instalar.
 type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }
@@ -95,7 +102,7 @@ async function submitLogin() {
       </div>
       <nav aria-label="Secciones" class="flex-1 overflow-y-auto px-3">
         <ul class="flex flex-col gap-1">
-          <li v-for="item in nav" :key="item.to">
+          <li v-for="item in visibleNav" :key="item.to">
             <RouterLink :to="item.to" :aria-current="active(item.to) ? 'page' : undefined"
               class="flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition duration-300 ease-out-soft"
               :class="active(item.to) ? 'bg-gold/15 text-gold' : 'text-white/75 hover:bg-white/5 hover:text-white'">
@@ -110,12 +117,16 @@ async function submitLogin() {
         <button v-if="installPrompt" type="button" class="btn-ghost w-full" @click="install">
           <Icon name="download-simple" class="size-4" />Instalar aplicación
         </button>
-        <div class="flex items-center gap-3">
-          <Icon name="user-circle" class="size-9 text-mist" />
-          <div class="min-w-0 flex-1">
-            <p class="truncate text-sm font-medium">{{ store.session.username }}</p>
-            <p class="truncate text-xs" :class="status.live ? 'text-jade' : 'text-gold-soft'">{{ status.label }}</p>
-          </div>
+        <p class="truncate px-1 text-xs" :class="status.live ? 'text-jade' : 'text-gold-soft'">{{ status.label }}</p>
+        <div class="flex items-center gap-2">
+          <RouterLink to="/mi-cuenta" class="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-1 transition duration-300 ease-out-soft hover:bg-white/5"
+            :class="active('/mi-cuenta') ? 'bg-gold/15' : ''" :aria-current="active('/mi-cuenta') ? 'page' : undefined" title="Mi cuenta">
+            <Icon name="user-circle" class="size-9 text-mist" />
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-sm font-medium">{{ displayName() }}</span>
+              <span class="block truncate text-xs text-mist">{{ roleLabel(store.session.role) }}</span>
+            </span>
+          </RouterLink>
           <button type="button" class="btn-ghost size-9 p-0" aria-label="Cerrar sesión" title="Cerrar sesión" :disabled="store.busy" @click="logout">
             <Icon name="sign-out" class="size-4" />
           </button>

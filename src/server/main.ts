@@ -1,4 +1,4 @@
-import { isNotNull } from 'drizzle-orm'
+import { and, eq, isNotNull } from 'drizzle-orm'
 import { loadConfig } from '../config.js'
 import { createDatabase } from '../db/client.js'
 import { admins } from '../db/schema.js'
@@ -30,7 +30,7 @@ try {
     throw new Error('Las operaciones Webgun reales requieren WhatsApp conectado por Evolution')
   }
   if (config.whatsappMode === 'evolution') {
-    const [admin] = await db.select({ id: admins.id }).from(admins).where(isNotNull(admins.whatsappJid)).limit(1)
+    const [admin] = await db.select({ id: admins.id }).from(admins).where(and(isNotNull(admins.whatsappJid), eq(admins.active, true))).limit(1)
     if (!admin) throw new Error('Antes de activar WhatsApp, crea un administrador con número vinculado')
   }
   await app.listen({ host: config.host, port: config.port })

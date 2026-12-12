@@ -1,13 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { act, post, store } from '../store'
 
-// Se muestra solo el número; un ID de WhatsApp (@lid) se deja completo.
-const shown = (jid: string | null | undefined) => jid?.endsWith('@s.whatsapp.net') ? jid.replace(/@.*$/, '') : jid ?? ''
-const phone = ref(shown(store.admin?.whatsappJid))
-watch(() => store.admin?.whatsappJid, value => { if (document.activeElement?.id !== 'admin-phone') phone.value = shown(value) })
 const instructions = ref('')
 const loadedInstructions = ref(false)
 onMounted(async () => {
@@ -17,7 +13,6 @@ onMounted(async () => {
   } finally { loadedInstructions.value = true }
 })
 
-const savePhone = () => act(() => post('/api/admin/me/whatsapp', { phone: phone.value }), 'Número guardado.')
 const saveInstructions = () => act(() => post('/api/admin/settings/recharge', { instructions: instructions.value }), 'Datos de transferencia guardados.')
 
 // Simulador: solo en modo de prueba local (sin WhatsApp real).
@@ -43,18 +38,9 @@ async function simulate() {
 </script>
 
 <template>
-  <PageHeader title="Configuración" description="Tu número de administrador, los datos de transferencia que envía el bot y las herramientas de prueba." />
+  <PageHeader title="Configuración" description="Datos de transferencia que envía el bot y herramientas de prueba. Tu número y tu contraseña están en Mi cuenta." />
 
   <div class="grid gap-4 xl:grid-cols-2">
-    <section class="card p-6" aria-labelledby="mi-whatsapp">
-      <div class="flex items-center gap-3"><Icon name="whatsapp-logo" class="size-6 text-gold" /><h2 id="mi-whatsapp" class="text-lg font-semibold">Mi WhatsApp de administrador</h2></div>
-      <p class="mt-2 text-sm text-mist">A este número llegan los avisos para aprobar solicitudes. Código de país, sin + ni espacios.</p>
-      <form class="mt-5 flex flex-wrap gap-3" @submit.prevent="savePhone">
-        <label class="min-w-60 flex-1"><span class="sr-only">Número</span><input id="admin-phone" v-model="phone" required placeholder="56912345678" class="field" /></label>
-        <button :disabled="store.busy" class="btn-primary">Guardar número</button>
-      </form>
-    </section>
-
     <section class="card p-6" aria-labelledby="transferencia">
       <div class="flex items-center gap-3"><Icon name="bank" class="size-6 text-gold" /><h2 id="transferencia" class="text-lg font-semibold">Datos de transferencia para recargas</h2></div>
       <p class="mt-2 text-sm text-mist">El bot envía este texto al cliente antes de pedir el comprobante. Si queda vacío, no abre nuevas recargas.</p>

@@ -1,10 +1,19 @@
-import { mysqlTable, varchar, timestamp, bigint, index, int, text, longtext, mysqlEnum, uniqueIndex } from 'drizzle-orm/mysql-core'
+import { mysqlTable, varchar, timestamp, bigint, index, int, text, longtext, mysqlEnum, uniqueIndex, boolean } from 'drizzle-orm/mysql-core'
 
 export const admins = mysqlTable('admins', {
   id: varchar('id', { length: 36 }).primaryKey(),
   username: varchar('username', { length: 80 }).notNull().unique(),
   whatsappJid: varchar('whatsapp_jid', { length: 100 }).unique(),
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
+  // admin: todo, incluida la gestión de usuarios y la configuración; operator: operación diaria.
+  role: mysqlEnum('role', ['admin', 'operator']).notNull().default('admin'),
+  // Usuario de soporte (por ejemplo qa_admin): no aparece en el panel ni puede ser editado por otros.
+  // Solo se crea con `npm run admin:create -- usuario --oculto`.
+  hidden: boolean('hidden').notNull().default(false),
+  // Desactivado: no puede ingresar ni recibe avisos. No se borra para conservar la auditoría.
+  active: boolean('active').notNull().default(true),
+  displayName: varchar('display_name', { length: 80 }),
+  lastLoginAt: timestamp('last_login_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 })
 

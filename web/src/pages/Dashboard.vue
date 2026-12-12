@@ -4,7 +4,7 @@ import Icon from '../components/Icon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusChip from '../components/StatusChip.vue'
 import type { IconName } from '../icons'
-import { money, operationStatus, store } from '../store'
+import { displayName, money, operationStatus, store } from '../store'
 import { kindLabel, phoneOf } from '../thread'
 
 const status = computed(() => operationStatus(store.admin))
@@ -33,7 +33,7 @@ const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL',
 </script>
 
 <template>
-  <PageHeader :title="`Hola, ${store.session?.username ?? ''}`" description="Resumen de la operación del bot y de la caja.">
+  <PageHeader :title="`Hola, ${displayName()}`" description="Resumen de la operación del bot y de la caja.">
     <span class="chip px-3 py-1" :class="status.live ? 'bg-jade/15 text-[#8ff0c8]' : 'bg-gold/15 text-gold-soft'">{{ status.label }}</span>
   </PageHeader>
 
