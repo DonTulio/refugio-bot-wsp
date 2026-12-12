@@ -30,7 +30,7 @@ BUNDLE_FILES = (
     'deploy/nginx/qa.http.conf.example', 'deploy/nginx/qa.conf.example',
     'deploy/nginx/reload-nginx.sh', 'deploy/mysql/qa_utf8mb4.sql', 'scripts/qa_setup.py',
 )
-BUNDLE_DIRS = ('src', 'web/src', 'drizzle')
+BUNDLE_DIRS = ('src', 'web/src','web/public', 'drizzle')
 
 
 def ask(label: str, default: str | None = None) -> str:
