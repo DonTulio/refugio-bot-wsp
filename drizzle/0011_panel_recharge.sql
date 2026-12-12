@@ -1,0 +1,1 @@
+ALTER TABLE `requests` ADD `origin` enum('whatsapp','panel') DEFAULT 'whatsapp' NOT NULL;

@@ -202,7 +202,7 @@ export class WebgunWorker {
       ? withdrawalMinimum(await hasDebitedWithdrawal(this.db, request.contactJid, request.id)) : 0
     if (!request || request.status !== 'processing' || !request.approvedAmount || request.approvedAmount <= 0 ||
         (request.kind === 'registration' && !operationAllowed(this.config.webgunRegistrationMode, this.config.webgunRegistrationAllowlist, request.contactJid)) ||
-        (request.kind === 'recharge' && (!request.hasProof || request.approvedAmount > 99_999_999 ||
+        (request.kind === 'recharge' && (!request.hasProof && request.origin !== 'panel' || request.approvedAmount > 99_999_999 ||
           !operationAllowed(this.config.webgunRechargeMode, this.config.webgunRechargeAllowlist, request.contactJid))) ||
         (request.kind === 'withdrawal' && (!request.clientConfirmedAt || !request.summary || !allowedWithdrawalAmount(request.approvedAmount, minimum) ||
           !operationAllowed(this.config.webgunWithdrawalMode, this.config.webgunWithdrawalAllowlist, request.contactJid)))) {

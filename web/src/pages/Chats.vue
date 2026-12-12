@@ -3,8 +3,9 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import StatusChip from '../components/StatusChip.vue'
+import RechargeModal from '../components/RechargeModal.vue'
 import { act, money, post, store, type ContactRow } from '../store'
-import { buildThread, kindLabel, openRequestFor, phoneOf, sameDay,
+import { buildThread, isOpen, kindLabel, openRequestFor, phoneOf, sameDay,
   type IncomingRow, type OutgoingRow, type RequestSummary, type ThreadItem } from '../thread'
 
 // Chats al estilo WhatsApp: lista de conversaciones a la izquierda y el historial a la derecha.
@@ -14,7 +15,15 @@ const router = useRouter()
 const selected = computed(() => typeof route.params.jid === 'string' && route.params.jid ? route.params.jid : null)
 const search = ref('')
 const thread = ref<ThreadItem[]>([])
-const contactRequests = ref<RequestSummary[]>([])
+type ContactRequest = RequestSummary & { id: string; createdAt: string }
+type Profile = { name: string | null; customerName: string | null; createdAt: string; lastMessageAt: string
+  webgunUser: string | null; accountCreatedAt: string | null; accessSentAt: string | null; isAdmin: boolean }
+const contactRequests = ref<ContactRequest[]>([])
+const profile = ref<Profile | null>(null)
+const rechargeMode = ref({ live: false, available: false })
+// En pantallas anchas el perfil se ve junto al chat; en las demás se abre encima.
+const showProfile = ref(typeof window !== 'undefined' && window.matchMedia('(min-width: 1280px)').matches)
+const recharging = ref(false)
 const loadError = ref('')
 const loading = ref(false)
 const scroller = ref<HTMLElement | null>(null)
@@ -57,6 +66,19 @@ function delivery(item: ThreadItem) {
   return item.direction === 'in' ? '' : { pending: 'pendiente', sending: 'enviando', sent: '✓', failed: 'falló' }[item.status] ?? item.status
 }
 function open(jid: string) { void router.push(`/chats/${encodeURIComponent(jid)}`) }
+function date(value: string | null) {
+  return value ? new Date(value).toLocaleDateString('es-CL', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
+}
+function dateTime(value: string | null) {
+  return value ? new Date(value).toLocaleString('es-CL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—'
+}
+const busyRequest = computed(() => contactRequests.value.find(request => isOpen(request.status)) ?? null)
+const canRecharge = computed(() => !!current.value && !current.value.isAdmin && !profile.value?.isAdmin && rechargeMode.value.available)
+const completedRecharges = computed(() => contactRequests.value.filter(request => request.kind === 'recharge' && ['completed', 'simulated'].includes(request.status)))
+const rechargedTotal = computed(() => completedRecharges.value.reduce((sum, request) => sum + (request.approvedAmount ?? 0), 0))
+function startRecharge() { recharging.value = true }
+function rechargeDone() { recharging.value = false; void load(false) }
+
 
 async function load(scrollToEnd: boolean) {
   const jid = selected.value
@@ -65,13 +87,16 @@ async function load(scrollToEnd: boolean) {
   try {
     const response = await fetch(`/api/admin/conversations/${encodeURIComponent(jid)}`)
     if (!response.ok) throw new Error('No se pudo cargar la conversación')
-    const data = await response.json() as { incoming: IncomingRow[]; outgoing: OutgoingRow[]; requests: RequestSummary[] }
+    const data = await response.json() as { incoming: IncomingRow[]; outgoing: OutgoingRow[]; requests: ContactRequest[]
+      contact: Profile | null; recharge: { live: boolean; available: boolean } }
     if (selected.value !== jid) return
     const box = scroller.value
     const nearEnd = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 80
     const previous = thread.value.length
     thread.value = buildThread(data.incoming, data.outgoing)
     contactRequests.value = data.requests
+    profile.value = data.contact
+    rechargeMode.value = data.recharge
     loadError.value = ''
     if (scrollToEnd || (nearEnd && thread.value.length !== previous)) {
       await nextTick()
@@ -80,7 +105,14 @@ async function load(scrollToEnd: boolean) {
   } catch (cause) { loadError.value = cause instanceof Error ? cause.message : 'Error de conexión' }
   finally { loading.value = false }
 }
-watch(selected, () => { thread.value = []; contactRequests.value = []; void load(true) }, { immediate: true })
+watch(selected, () => { thread.value = []; contactRequests.value = []; profile.value = null; void load(true) }, { immediate: true })
+// Desde Contactos se llega con ?recargar=1: abre el perfil y la recarga apenas se sepa si está disponible.
+watch([() => route.query.recargar, profile], ([flag]) => {
+  if (flag !== '1' || !profile.value) return
+  void router.replace({ query: {} })
+  showProfile.value = true
+  if (canRecharge.value && !busyRequest.value) recharging.value = true
+}, { immediate: true })
 watch(() => store.tick, () => { void load(false) })
 
 function retry(id: number) { void act(() => post(`/api/admin/messages/${id}/retry`), 'Mensaje reencolado.') }
@@ -88,7 +120,8 @@ function retry(id: number) { void act(() => post(`/api/admin/messages/${id}/retr
 
 <template>
   <h1 class="sr-only">Chats</h1>
-  <section class="card grid h-[calc(100dvh-7.5rem)] min-h-[32rem] overflow-hidden lg:h-[calc(100dvh-4rem)] md:grid-cols-[20rem_minmax(0,1fr)]">
+  <section class="card relative grid h-[calc(100dvh-7.5rem)] min-h-[32rem] overflow-hidden lg:h-[calc(100dvh-4rem)] md:grid-cols-[20rem_minmax(0,1fr)]"
+    :class="current && showProfile ? 'xl:grid-cols-[18rem_minmax(0,1fr)_20rem]' : ''">
     <!-- Lista de conversaciones -->
     <aside class="min-h-0 flex-col border-white/10 md:flex md:border-r" :class="selected ? 'hidden' : 'flex'" aria-label="Conversaciones">
       <div class="border-b border-white/10 p-3">
@@ -131,8 +164,15 @@ function retry(id: number) { void act(() => post(`/api/admin/messages/${id}/retr
             <p class="truncate font-semibold">{{ title(current) }}</p>
             <p class="truncate text-xs text-mist">{{ [phoneOf(current.jid), current.webgunUser ? `Usuario ${current.webgunUser}` : ''].filter(Boolean).join(' · ') }}</p>
           </div>
+          <button v-if="canRecharge && !showProfile" type="button" class="btn-primary hidden px-3 sm:inline-flex" :disabled="!!busyRequest" @click="startRecharge">
+            <Icon name="coins" class="size-4" />Recargar
+          </button>
+          <button type="button" class="btn-ghost size-9 shrink-0 p-0" :class="showProfile ? 'border-gold/40 text-gold' : ''"
+            :aria-pressed="showProfile" aria-controls="perfil-contacto" aria-label="Perfil del contacto" @click="showProfile = !showProfile">
+            <Icon name="identification-card" class="size-4" />
+          </button>
         </header>
-        <div v-if="contactRequests.length" class="flex gap-2 overflow-x-auto border-b border-white/10 bg-navy/60 px-4 py-2">
+        <div v-if="contactRequests.length && !showProfile" class="flex gap-2 overflow-x-auto border-b border-white/10 bg-navy/60 px-4 py-2">
           <span v-for="request in contactRequests.slice(0, 6)" :key="request.code" class="flex shrink-0 items-center gap-2 rounded-xl bg-surface px-3 py-1 text-xs" :title="request.code">
             {{ kindLabel(request.kind) }} {{ money(request.approvedAmount ?? request.requestedAmount) }}<StatusChip :status="request.status" />
           </span>
@@ -162,5 +202,61 @@ function retry(id: number) { void act(() => post(`/api/admin/messages/${id}/retr
         <footer class="border-t border-white/10 bg-navy px-4 py-3 text-center text-xs text-mist">El bot atiende esta conversación. Las respuestas se envían por WhatsApp.</footer>
       </template>
     </div>
+
+    <!-- Perfil del contacto: columna propia en pantallas anchas, panel encima del chat en las demás. -->
+    <aside v-if="current && showProfile" id="perfil-contacto" aria-label="Perfil del contacto"
+      class="absolute inset-y-0 right-0 z-10 flex w-full flex-col overflow-y-auto border-white/10 bg-navy shadow-2xl sm:w-80 sm:border-l xl:static xl:w-auto xl:shadow-none">
+      <div class="flex items-center justify-between border-b border-white/10 px-4 py-3">
+        <h2 class="font-semibold">Perfil</h2>
+        <button type="button" class="btn-ghost size-9 p-0" aria-label="Cerrar perfil" @click="showProfile = false"><Icon name="x" class="size-4" /></button>
+      </div>
+      <div class="flex flex-col items-center gap-2 px-4 pt-6 pb-4 text-center">
+        <span class="grid size-16 place-items-center rounded-full text-xl font-semibold" :class="current.isAdmin ? 'bg-gold text-ink' : 'bg-raised'">{{ initials(current) }}</span>
+        <p class="font-semibold text-balance">{{ title(current) }}</p>
+        <p class="text-sm text-mist">+{{ phoneOf(current.jid) }}</p>
+        <p v-if="profile?.name && profile.name !== profile.customerName" class="text-xs text-mist">Perfil de WhatsApp: {{ profile.name }}</p>
+      </div>
+
+      <div v-if="!profile" class="flex flex-col gap-2 px-4" aria-label="Cargando perfil">
+        <div v-for="n in 4" :key="n" class="h-10 animate-pulse rounded-xl bg-white/5"></div>
+      </div>
+      <template v-else>
+        <div v-if="!current.isAdmin && !profile.isAdmin" class="px-4 pb-4">
+          <button v-if="canRecharge" type="button" class="btn-primary w-full" :disabled="!!busyRequest" @click="startRecharge">
+            <Icon name="coins" class="size-4" />Recargar saldo
+          </button>
+          <p v-if="canRecharge && busyRequest" class="mt-2 text-xs text-mist">Tiene una solicitud en curso ({{ kindLabel(busyRequest.kind).toLocaleLowerCase('es') }}). Resuélvela antes de recargar.</p>
+          <p v-else-if="canRecharge" class="mt-2 text-xs text-mist">{{ rechargeMode.live ? 'Se carga en la caja real.' : 'Modo simulación: no se aplica en la plataforma.' }}</p>
+          <p v-else class="rounded-xl bg-white/5 px-3 py-2 text-xs text-mist">Las recargas reales están desactivadas para este número.</p>
+        </div>
+
+        <dl class="mx-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-3 rounded-xl bg-surface px-4 py-4 text-sm">
+          <dt class="text-mist">Usuario</dt><dd class="truncate text-right font-medium">{{ profile.webgunUser ?? 'Sin cuenta' }}</dd>
+          <dt class="text-mist">Cuenta creada</dt><dd class="text-right">{{ date(profile.accountCreatedAt) }}</dd>
+          <dt class="text-mist">Último enlace</dt><dd class="text-right">{{ dateTime(profile.accessSentAt) }}</dd>
+          <dt class="text-mist">Cliente desde</dt><dd class="text-right">{{ date(profile.createdAt) }}</dd>
+          <dt class="text-mist">Recargas</dt><dd class="text-right">{{ completedRecharges.length }} · {{ money(rechargedTotal) }}</dd>
+        </dl>
+
+        <section class="flex flex-col gap-2 px-4 py-4" aria-labelledby="perfil-solicitudes">
+          <div class="flex items-center justify-between">
+            <h3 id="perfil-solicitudes" class="text-sm font-medium">Solicitudes</h3>
+            <RouterLink :to="{ path: '/auditoria', query: { numero: current.jid } }" class="text-xs text-gold hover:text-gold-soft">Auditoría</RouterLink>
+          </div>
+          <p v-if="!contactRequests.length" class="rounded-xl bg-white/5 px-3 py-4 text-center text-xs text-mist">Todavía no hay solicitudes.</p>
+          <ul v-else class="flex flex-col gap-2">
+            <li v-for="request in contactRequests.slice(0, 12)" :key="request.id" class="flex items-center justify-between gap-2 rounded-xl bg-surface px-3 py-2">
+              <span class="min-w-0">
+                <span class="block truncate text-sm">{{ kindLabel(request.kind) }} · {{ money(request.approvedAmount ?? request.requestedAmount) }}</span>
+                <span class="block text-xs text-mist">{{ request.code }} · {{ dateTime(request.createdAt) }}</span>
+              </span>
+              <StatusChip :status="request.status" />
+            </li>
+          </ul>
+        </section>
+      </template>
+    </aside>
   </section>
+  <RechargeModal v-if="current" :open="recharging" :jid="current.jid" :name="title(current)" :webgun-user="profile?.webgunUser ?? current.webgunUser"
+    :live="rechargeMode.live" @close="recharging = false" @done="rechargeDone" />
 </template>

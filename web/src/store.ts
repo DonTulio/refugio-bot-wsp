@@ -10,7 +10,7 @@ export type AdminInfo = { username: string; displayName: string | null; role: Ro
   webgunWithdrawalMode: string; webgunWithdrawalRestricted: boolean
   agentEnabled: boolean; model: string }
 export type RequestRow = RequestSummary & { id: string; contactJid: string; hasProof: number; summary: string | null
-  createdAt?: string; updatedAt?: string }
+  origin?: 'whatsapp' | 'panel'; createdAt?: string; updatedAt?: string }
 export type ContactRow = { jid: string; name: string | null; customerName: string | null; webgunUser: string | null
   lastMessageAt: string; isAdmin: boolean }
 

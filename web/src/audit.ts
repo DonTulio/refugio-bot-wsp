@@ -30,7 +30,7 @@ const STAGES: Record<string, string> = {
 const ADMIN_EVENTS: Record<string, string> = {
   'admin.login': 'Inicio de sesión', 'admin.login_failed': 'Inicio de sesión fallido', 'admin.logout': 'Cierre de sesión',
   'admin.whatsapp.updated': 'Cambió su WhatsApp', 'settings.recharge.updated': 'Cambió los datos de transferencia',
-  'message.retry': 'Reintentó un mensaje', 'request.approved': 'Aprobó una solicitud', 'request.rejected': 'Rechazó una solicitud',
+  'message.retry': 'Reintentó un mensaje', 'request.approved': 'Aprobó una solicitud', 'request.panel_recharge': 'Recargó desde el panel', 'request.rejected': 'Rechazó una solicitud',
   'withdrawal.payout_confirmed': 'Informó transferencia', 'withdrawal.payout_problem': 'Informó problema al transferir',
   'withdrawal.debit_manually_confirmed': 'Confirmó descuento manual', 'withdrawal.no_debit_manually_confirmed': 'Confirmó que no hubo descuento',
   'simulator.message': 'Usó el simulador',

@@ -102,7 +102,7 @@ const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL',
             <Icon :name="item.kind === 'registration' ? 'user-circle' : item.kind === 'recharge' ? 'coins' : 'bank'" class="size-5" />
           </span>
           <div class="min-w-0 flex-1">
-            <p class="truncate text-sm font-medium">{{ kindLabel(item.kind) }} · {{ nameOf(item.contactJid) }}</p>
+            <p class="truncate text-sm font-medium">{{ kindLabel(item.kind) }}{{ item.origin === 'panel' ? ' desde el panel' : '' }} · {{ nameOf(item.contactJid) }}</p>
             <p class="text-xs text-mist">{{ money(item.approvedAmount ?? item.requestedAmount) }} · {{ when(item.createdAt) }}</p>
           </div>
           <StatusChip :status="item.status" />

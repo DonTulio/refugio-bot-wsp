@@ -53,6 +53,8 @@ export const requests = mysqlTable('requests', {
   approvedAmount: bigint('approved_amount', { mode: 'number' }),
   summary: text('summary'),
   hasProof: int('has_proof').notNull().default(0),
+  // «panel»: recarga directa hecha por un usuario del panel (sin comprobante ni aprobación por WhatsApp).
+  origin: mysqlEnum('origin', ['whatsapp', 'panel']).notNull().default('whatsapp'),
   assignedAdminId: varchar('assigned_admin_id', { length: 36 }).references(() => admins.id),
   adminReason: text('admin_reason'),
   clientConfirmedAt: timestamp('client_confirmed_at'),

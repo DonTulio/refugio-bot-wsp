@@ -173,6 +173,50 @@ export class FlowService {
         : `Tu último saldo verificado fue ${money(balance)}. Indícame un monto menor o escribe «cambió mi saldo» para verificarlo otra vez.` }, fallback)
   }
 
+  /** Si el panel puede recargar a este número y si la recarga será real o simulada. */
+  panelRechargeMode(jid: string): { live: boolean; available: boolean } {
+    const live = this.rechargeIsLive(jid)
+    return { live, available: live || this.config.whatsappMode !== 'evolution' }
+  }
+
+  /**
+   * Recarga directa desde el panel: queda aprobada por quien la pidió y sigue el mismo camino que una
+   * recarga aprobada por WhatsApp (worker real o simulación). El cliente recibe solo el resultado.
+   */
+  async panelRecharge(input: { contactJid: string; amount: number; reason: string | null; adminId: string }):
+      Promise<{ ok: true; id: string; code: string; live: boolean } | { ok: false; status: number; error: string }> {
+    const { contactJid, amount, adminId } = input
+    const reason = input.reason?.trim().slice(0, 300) || null
+    if (!validAmount(amount) || amount > 99_999_999) return { ok: false, status: 400, error: 'El monto no es válido.' }
+    const live = this.rechargeIsLive(contactJid)
+    if (!live && this.config.whatsappMode === 'evolution') {
+      return { ok: false, status: 409, error: 'Las recargas reales están desactivadas para este número.' }
+    }
+    const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
+      .where(eq(webgunAccounts.contactJid, contactJid)).limit(1)
+    if (live && !account) return { ok: false, status: 409, error: 'Este contacto todavía no tiene una cuenta creada.' }
+    const id = randomUUID()
+    const requestCode = code()
+    const result = await this.db.transaction(async tx => {
+      // Bloquea al contacto para que una solicitud que llegue por WhatsApp no se cruce con esta.
+      const [contact] = await tx.select({ jid: contacts.jid }).from(contacts).where(eq(contacts.jid, contactJid)).for('update')
+      if (!contact) return { ok: false as const, status: 404, error: 'Contacto no encontrado.' }
+      const [busy] = await tx.select({ code: requests.code }).from(requests).where(and(eq(requests.contactJid, contactJid),
+        or(inArray(requests.status, ['collecting', 'awaiting_client_confirmation', 'awaiting_approval', 'approved', 'processing', 'awaiting_payout']),
+          and(eq(requests.kind, 'withdrawal'), eq(requests.status, 'needs_review'))))).limit(1)
+      if (busy) return { ok: false as const, status: 409, error: `El contacto tiene una solicitud en curso (${busy.code}). Resuélvela antes de recargar.` }
+      await tx.insert(requests).values({ id, code: requestCode, contactJid, kind: 'recharge', status: 'approved', origin: 'panel',
+        requestedAmount: amount, approvedAmount: amount, assignedAdminId: adminId,
+        summary: reason ? `Recarga desde el panel: ${reason}` : 'Recarga desde el panel' })
+      await recordRequestEvent(tx, { id, code: requestCode, contactJid, kind: 'recharge' },
+        { event: 'created', to: 'approved', actor: 'admin', adminId, amount, detail: reason ? `desde el panel: ${reason}` : 'desde el panel' })
+      await recordAdminAudit(tx, { adminId, event: 'request.panel_recharge', requestId: id,
+        detail: `${requestCode} · monto ${amount}${reason ? ` · ${reason}` : ''}` })
+      return { ok: true as const, id, code: requestCode, live }
+    })
+    return result
+  }
+
   async accept(message: Inbound): Promise<boolean> {
     if (!/^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(message.senderJid)) return false
     const now = Date.now()
@@ -1367,7 +1411,7 @@ export class FlowService {
       if (request.kind === 'recharge' && this.rechargeIsLive(request.contactJid)) {
         const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
-        if (!account || !request.hasProof || !validAmount(request.approvedAmount) || request.approvedAmount > 99_999_999) {
+        if (!account || !request.hasProof && request.origin !== 'panel' || !validAmount(request.approvedAmount) || request.approvedAmount > 99_999_999) {
           const updated = await this.db.update(requests).set({ status: 'needs_review', updatedAt: new Date() })
             .where(and(eq(requests.id, request.id), eq(requests.status, 'approved')))
           if (updated[0].affectedRows === 1) await recordRequestEvent(this.db, request, { event: 'status_changed', from: 'approved', to: 'needs_review',
@@ -1422,7 +1466,9 @@ export class FlowService {
       .where(and(inArray(requests.status, ['simulated', 'rejected']), isNull(outgoingMessages.id))).limit(100)
     for (const { request } of decided) {
       if (request.status === 'simulated') {
-        const body = `✅ Aprobado por ${money(request.approvedAmount)}. (Simulación: no se aplicó en la plataforma.)`
+        const body = request.origin === 'panel'
+          ? `✅ ¡Listo! Cargamos ${money(request.approvedAmount)} en tu cuenta. (Simulación: no se aplicó en la plataforma.)`
+          : `✅ Aprobado por ${money(request.approvedAmount)}. (Simulación: no se aplicó en la plataforma.)`
         const [linked] = request.kind === 'recharge' ? await this.db.select({ user: webgunAccounts.webgunUser })
           .from(webgunAccounts).where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1) : []
         // Igual que una recarga real: después de cada recarga va el enlace de acceso.

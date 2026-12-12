@@ -155,7 +155,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     const rows = await db.select({ id: requests.id, code: requests.code, contactJid: requests.contactJid,
       kind: requests.kind, status: requests.status, requestedAmount: requests.requestedAmount,
       approvedAmount: requests.approvedAmount, summary: requests.summary, hasProof: requests.hasProof,
-      assignedAdminId: requests.assignedAdminId, adminReason: requests.adminReason,
+      assignedAdminId: requests.assignedAdminId, adminReason: requests.adminReason, origin: requests.origin,
       createdAt: requests.createdAt, updatedAt: requests.updatedAt })
       .from(requests).orderBy(desc(requests.createdAt)).limit(100)
     return { requests: rows }
@@ -198,7 +198,7 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
     if (!await adminAccess(request, reply)) return
     const jid = request.params.jid
     if (!/^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(jid)) return reply.code(400).send({ error: 'Contacto inválido' })
-    const [incoming, outgoing, contactRequests] = await Promise.all([
+    const [incoming, outgoing, contactRequests, profile] = await Promise.all([
       db.select({ id: incomingMessages.id, text: incomingMessages.text, mediaMime: incomingMessages.mediaMime,
         status: incomingMessages.status, createdAt: incomingMessages.createdAt })
         .from(incomingMessages).where(eq(incomingMessages.senderJid, jid)).orderBy(desc(incomingMessages.id)).limit(200),
@@ -208,8 +208,29 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
       db.select({ id: requests.id, code: requests.code, kind: requests.kind, status: requests.status,
         requestedAmount: requests.requestedAmount, approvedAmount: requests.approvedAmount, createdAt: requests.createdAt })
         .from(requests).where(eq(requests.contactJid, jid)).orderBy(desc(requests.createdAt)).limit(50),
+      db.select({ name: contacts.name, customerName: contacts.customerName, createdAt: contacts.createdAt,
+        lastMessageAt: contacts.lastMessageAt, webgunUser: webgunAccounts.webgunUser, accountCreatedAt: webgunAccounts.createdAt,
+        accessSentAt: webgunAccounts.accessSentAt, adminId: admins.id })
+        .from(contacts).leftJoin(webgunAccounts, eq(webgunAccounts.contactJid, contacts.jid))
+        .leftJoin(admins, eq(admins.whatsappJid, contacts.jid)).where(eq(contacts.jid, jid)).limit(1),
     ])
-    return { incoming, outgoing, requests: contactRequests }
+    const [row] = profile
+    const contact = row ? (({ adminId, ...rest }) => ({ ...rest, isAdmin: !!adminId }))(row) : null
+    return { contact, recharge: flow.panelRechargeMode(jid), incoming, outgoing, requests: contactRequests }
+  })
+
+  // Recarga directa desde el panel: queda aprobada por quien la hace y el cliente recibe solo el resultado.
+  app.post<{ Params: { jid: string }; Body: { amount?: unknown; reason?: unknown } }>('/api/admin/contacts/:jid/recharge', async (request, reply) => {
+    const admin = await adminAccess(request, reply, true)
+    if (!admin) return
+    const jid = request.params.jid
+    if (!/^[0-9]{5,20}@(s\.whatsapp\.net|lid)$/.test(jid)) return reply.code(400).send({ error: 'Contacto inválido' })
+    const amount = typeof request.body?.amount === 'number' ? request.body.amount
+      : typeof request.body?.amount === 'string' ? Number(request.body.amount.replace(/[.$\s]/g, '')) : NaN
+    const reason = typeof request.body?.reason === 'string' ? request.body.reason : null
+    const result = await flow.panelRecharge({ contactJid: jid, amount, reason, adminId: admin.id })
+    if (!result.ok) return reply.code(result.status).send({ error: result.error })
+    return { id: result.id, code: result.code, live: result.live }
   })
 
   // Seguimiento: línea de tiempo de solicitudes, interpretaciones del modelo y acciones del panel.

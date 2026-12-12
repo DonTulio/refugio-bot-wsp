@@ -29,6 +29,8 @@ import i25 from '@phosphor-icons/core/assets/regular/funnel.svg?raw'
 import i26 from '@phosphor-icons/core/assets/regular/arrow-left.svg?raw'
 import i27 from '@phosphor-icons/core/assets/regular/paperclip.svg?raw'
 import i28 from '@phosphor-icons/core/assets/fill/poker-chip-fill.svg?raw'
+import i29 from '@phosphor-icons/core/assets/regular/info.svg?raw'
+import i30 from '@phosphor-icons/core/assets/regular/identification-card.svg?raw'
 
 export const ICONS = {
   'house': i0,
@@ -60,6 +62,8 @@ export const ICONS = {
   'arrow-left': i26,
   'paperclip': i27,
   'poker-chip:fill': i28,
+  'info': i29,
+  'identification-card': i30,
 } as const
 
 export type IconName = keyof typeof ICONS

@@ -60,7 +60,10 @@ const when = (value: string) => value ? new Date(value).toLocaleString('es-CL', 
             </td>
             <td class="whitespace-nowrap text-mist">{{ when(contact.lastMessageAt) }}</td>
             <td class="text-right">
-              <RouterLink :to="`/chats/${encodeURIComponent(contact.jid)}`" class="btn-ghost px-2 py-1 text-xs"><Icon name="chats-circle" class="size-4" />Chat</RouterLink>
+              <span class="inline-flex gap-2">
+                <RouterLink v-if="!contact.isAdmin" :to="{ path: `/chats/${encodeURIComponent(contact.jid)}`, query: { recargar: '1' } }" class="btn-ghost px-2 py-1 text-xs"><Icon name="coins" class="size-4" />Recargar</RouterLink>
+                <RouterLink :to="`/chats/${encodeURIComponent(contact.jid)}`" class="btn-ghost px-2 py-1 text-xs"><Icon name="chats-circle" class="size-4" />Chat</RouterLink>
+              </span>
             </td>
           </tr>
         </tbody>

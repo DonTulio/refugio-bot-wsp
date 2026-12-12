@@ -70,7 +70,7 @@ const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL',
       <li v-for="item in rows" :key="item.id">
         <RouterLink :to="`/chats/${encodeURIComponent(item.contactJid)}`" class="flex flex-col gap-2 px-4 py-4 transition duration-200 ease-out-soft hover:bg-white/5">
           <span class="flex items-center justify-between gap-2"><span class="truncate font-medium">{{ nameOf(item.contactJid) || phoneOf(item.contactJid) }}</span><StatusChip :status="item.status" /></span>
-          <span class="flex items-center justify-between gap-2 text-sm"><span>{{ kindLabel(item.kind) }} · {{ money(item.approvedAmount ?? item.requestedAmount) }}</span><span class="font-mono text-xs text-mist">{{ item.code }}</span></span>
+          <span class="flex items-center justify-between gap-2 text-sm"><span>{{ kindLabel(item.kind) }}<span v-if="item.origin === 'panel'" class="text-mist"> (panel)</span> · {{ money(item.approvedAmount ?? item.requestedAmount) }}</span><span class="font-mono text-xs text-mist">{{ item.code }}</span></span>
           <span class="text-xs text-mist">{{ when(item.createdAt) }}{{ item.hasProof ? ' · con comprobante' : '' }}</span>
         </RouterLink>
       </li>
@@ -82,7 +82,7 @@ const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL',
           <tr v-for="item in rows" :key="item.id">
             <td class="whitespace-nowrap text-mist">{{ when(item.createdAt) }}</td>
             <td class="font-mono text-xs font-semibold">{{ item.code }}</td>
-            <td>{{ kindLabel(item.kind) }}</td>
+            <td>{{ kindLabel(item.kind) }}<p v-if="item.origin === 'panel'" class="text-xs text-mist">Desde el panel</p></td>
             <td><p class="font-medium">{{ nameOf(item.contactJid) || phoneOf(item.contactJid) }}</p><p v-if="nameOf(item.contactJid)" class="text-xs text-mist">{{ phoneOf(item.contactJid) }}</p></td>
             <td class="whitespace-nowrap">{{ money(item.approvedAmount ?? item.requestedAmount) }}</td>
             <td><StatusChip :status="item.status" /></td>
