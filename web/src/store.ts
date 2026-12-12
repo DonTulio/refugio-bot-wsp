@@ -14,7 +14,12 @@ export type RequestRow = RequestSummary & { id: string; contactJid: string; hasP
 export type ContactRow = { jid: string; name: string | null; customerName: string | null; webgunUser: string | null
   lastMessageAt: string; isAdmin: boolean }
 
+export type Cashier = { balance: number | null; readAt: string | null; source: 'operation' | 'scheduled' | 'manual' | null
+  dirty: boolean; error: string | null; attemptAt: string | null; pending: boolean; canRefresh: boolean
+  workerExpected: boolean; intervalMinutes: number }
+
 export const store = reactive({
+  cashier: null as Cashier | null,
   ready: false,
   session: null as Session | null,
   admin: null as AdminInfo | null,
@@ -31,8 +36,8 @@ let timer: ReturnType<typeof setInterval> | undefined
 export async function refresh(): Promise<void> {
   if (!store.session) return
   try {
-    const [me, requests, contacts] = await Promise.all([
-      fetch('/api/admin/me'), fetch('/api/admin/requests'), fetch('/api/admin/contacts')])
+    const [me, requests, contacts, cashier] = await Promise.all([
+      fetch('/api/admin/me'), fetch('/api/admin/requests'), fetch('/api/admin/contacts'), fetch('/api/admin/cashier')])
     if (me.status === 401) { clearSession(); return }
     if (!me.ok || !requests.ok || !contacts.ok) throw new Error('No se pudo actualizar el panel')
     store.admin = await me.json() as AdminInfo
@@ -40,6 +45,7 @@ export async function refresh(): Promise<void> {
     if (store.session) { store.session.role = store.admin.role; store.session.displayName = store.admin.displayName }
     store.requests = (await requests.json() as { requests: RequestRow[] }).requests
     store.contacts = (await contacts.json() as { contacts: ContactRow[] }).contacts
+    if (cashier.ok) store.cashier = await cashier.json() as Cashier
     store.tick++
   } catch (cause) { store.error = message(cause) }
 }
@@ -54,7 +60,7 @@ export async function start(): Promise<void> {
 }
 
 function clearSession() {
-  store.session = null; store.admin = null; store.requests = []; store.contacts = []
+  store.session = null; store.admin = null; store.cashier = null; store.requests = []; store.contacts = []
 }
 
 export async function post<T = Record<string, unknown>>(path: string, body: object = {}): Promise<T> {

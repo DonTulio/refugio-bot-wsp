@@ -1,23 +1,50 @@
 import { and, asc, eq, inArray, isNotNull, lt, lte, or } from 'drizzle-orm'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
-import { admins, balanceQueries, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
+import { admins, balanceQueries, cashierBalance, outgoingMessages, requests, webgunAccounts, webgunJobs, withdrawalLocks } from '../db/schema.js'
 import { seal, unseal } from '../security/sealed.js'
 import { recordRequestEvent } from '../audit/events.js'
 import { accessText, rechargeDoneMessage, welcomeMessage } from '../flow/access.js'
 import { allowedWithdrawalAmount, withdrawalMinimum } from '../flow/withdrawal.js'
 import { hasDebitedWithdrawal } from '../flow/withdrawal-history.js'
-import { createWebgunAccount, readWebgunBalance, rechargeWebgunAccount, withdrawWebgunFunds, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
+import { createWebgunAccount, readCashierBalance, readWebgunBalance, rechargeWebgunAccount, withdrawWebgunFunds, type WebgunSettings, type RegistrationResult, type RechargeResult, type WithdrawalResult } from './browser.js'
 import { operationAllowed } from './scope.js'
+import { cashierRefreshDue } from './cashier.js'
 
 type Job = typeof webgunJobs.$inferSelect
 type Request = typeof requests.$inferSelect
 
 export class WebgunWorker {
   private running = false
+  private cashierSave: Promise<void> | null = null
+  // Credenciales para las operaciones: cada inicio de sesión deja de paso el saldo de la caja.
+  private webgun: WebgunSettings
 
   constructor(private config: AppConfig, private db: Database,
-    private credentials: { url: string; username: string; password: string }) {}
+    private credentials: { url: string; username: string; password: string }) {
+    this.webgun = { ...credentials, onCashierBalance: balance => { this.cashierSave = this.saveCashier(balance, 'operation') } }
+  }
+
+  private async saveCashier(balance: number, source: 'operation' | 'scheduled' | 'manual'): Promise<void> {
+    await this.db.insert(cashierBalance).values({ id: 1, balance, readAt: new Date(), source, dirty: false, error: null })
+      .onDuplicateKeyUpdate({ set: { balance, readAt: new Date(), source, dirty: false, error: null } })
+      .catch(() => { /* la lectura de paso nunca corta una operación */ })
+  }
+
+  /** Con el worker libre: lee el saldo si alguien lo pidió o si el panel está abierto y el valor quedó viejo. */
+  private async refreshCashier(): Promise<void> {
+    const [state] = await this.db.select().from(cashierBalance).where(eq(cashierBalance.id, 1)).limit(1)
+    if (!state) { await this.db.insert(cashierBalance).values({ id: 1 }).onDuplicateKeyUpdate({ set: { id: 1 } }); return }
+    const due = cashierRefreshDue(state, new Date(), this.config.webgunCashierRefreshMinutes * 60_000)
+    if (!due) return
+    await this.db.update(cashierBalance).set({ attemptAt: new Date() }).where(eq(cashierBalance.id, 1))
+    try {
+      await this.saveCashier(await readCashierBalance(this.credentials), due)
+    } catch (error) {
+      const code = error instanceof Error && /^[A-Z_]{3,60}$/.test(error.message) ? error.message : 'READ_FAILED'
+      await this.db.update(cashierBalance).set({ error: code }).where(eq(cashierBalance.id, 1))
+    }
+  }
 
   private async markReview(requestId: string, errorCode: string): Promise<void> {
     await this.db.transaction(async tx => {
@@ -60,17 +87,18 @@ export class WebgunWorker {
     return updated[0].affectedRows === 1 ? { ...job, status: 'preparing', attempts: job.attempts + 1 } : null
   }
 
-  private async checkBalance(): Promise<void> {
+  /** Atiende una consulta de saldo de cliente; devuelve false si no había ninguna. */
+  private async checkBalance(): Promise<boolean> {
     const now = new Date()
     const eligible = or(eq(balanceQueries.status, 'pending'),
       and(eq(balanceQueries.status, 'checking'), lt(balanceQueries.leaseUntil, now)))
     const [query] = await this.db.select().from(balanceQueries).where(eligible)
       .orderBy(asc(balanceQueries.createdAt)).limit(1)
-    if (!query) return
+    if (!query) return false
     const claimed = await this.db.update(balanceQueries).set({ status: 'checking', attempts: query.attempts + 1,
       leaseUntil: new Date(Date.now() + 2 * 60_000), updatedAt: new Date() })
       .where(and(eq(balanceQueries.contactJid, query.contactJid), eq(balanceQueries.queryId, query.queryId), eligible))
-    if (claimed[0].affectedRows !== 1) return
+    if (claimed[0].affectedRows !== 1) return true
     try {
       if (!operationAllowed(this.config.webgunWithdrawalMode, this.config.webgunWithdrawalAllowlist, query.contactJid)) {
         throw new Error('BALANCE_QUERY_NOT_ALLOWED')
@@ -78,7 +106,7 @@ export class WebgunWorker {
       const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
         .where(eq(webgunAccounts.contactJid, query.contactJid)).limit(1)
       if (account?.user !== query.webgunUser) throw new Error('BALANCE_QUERY_ACCOUNT_CHANGED')
-      const balance = await readWebgunBalance(this.credentials, query.webgunUser)
+      const balance = await readWebgunBalance(this.webgun, query.webgunUser)
       const minimum = withdrawalMinimum(await hasDebitedWithdrawal(this.db, query.contactJid))
       const shown = `$${balance.toLocaleString('es-CL')}`
       const firstNote = minimum > 1 ? `Tu primer retiro debe ser de al menos $${minimum.toLocaleString('es-CL')}` : ''
@@ -102,6 +130,7 @@ export class WebgunWorker {
           body: 'No pude consultar tu saldo en este momento. Inténtalo de nuevo más tarde; no se hizo ningún descuento.' })
       })
     }
+    return true
   }
 
   private async complete(request: Request, result: RegistrationResult): Promise<void> {
@@ -223,7 +252,7 @@ export class WebgunWorker {
           .where(eq(withdrawalLocks.contactJid, request.contactJid)).limit(1)
         if (!account || lock?.requestId !== request.id) { await this.markReview(job.requestId, 'WITHDRAWAL_LINK_INVALID'); return }
         try {
-          const result = await withdrawWebgunFunds(this.credentials, account.user, request.approvedAmount, beforeSubmit)
+          const result = await withdrawWebgunFunds(this.webgun, account.user, request.approvedAmount, beforeSubmit)
           await this.completeWithdrawal(request, result)
         } catch (error) {
           if (error instanceof Error && error.message === 'WEBGUN_INSUFFICIENT_FUNDS') {
@@ -236,10 +265,10 @@ export class WebgunWorker {
         const [account] = await this.db.select({ user: webgunAccounts.webgunUser }).from(webgunAccounts)
           .where(eq(webgunAccounts.contactJid, request.contactJid)).limit(1)
         if (!account) { await this.markReview(job.requestId, 'ACCOUNT_UNLINKED'); return }
-        const result = await rechargeWebgunAccount(this.credentials, account.user, request.approvedAmount, beforeSubmit)
+        const result = await rechargeWebgunAccount(this.webgun, account.user, request.approvedAmount, beforeSubmit)
         await this.completeRecharge(request, result)
       } else {
-        const result = await createWebgunAccount({ ...this.credentials, accessOrigin: this.config.webgunAccessOrigin },
+        const result = await createWebgunAccount({ ...this.webgun, accessOrigin: this.config.webgunAccessOrigin },
           request.approvedAmount, beforeSubmit)
         await this.complete(request, result)
       }
@@ -264,8 +293,12 @@ export class WebgunWorker {
         .where(and(eq(webgunJobs.status, 'submitting'), lt(webgunJobs.leaseUntil, new Date()))).limit(1)
       if (stale) { await this.markReview(stale.requestId, 'WORKER_INTERRUPTED_AFTER_SUBMIT'); return }
       const job = await this.claim()
-      if (job) await this.process(job)
-      else await this.checkBalance()
+      if (job) {
+        await this.process(job)
+        // El saldo leído al iniciar sesión es anterior a la operación: queda por confirmar.
+        if (this.cashierSave) { await this.cashierSave; this.cashierSave = null }
+        await this.db.update(cashierBalance).set({ dirty: true }).where(eq(cashierBalance.id, 1)).catch(() => {})
+      } else if (!await this.checkBalance()) await this.refreshCashier()
     } finally { this.running = false }
   }
 }

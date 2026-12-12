@@ -31,6 +31,11 @@ export function loadConfig() {
     throw new Error('WEBGUN_MESSAGE_KEY debe tener al menos 32 caracteres para activar el registro real')
   }
   const webgunAccessOrigin = process.env.WEBGUN_ACCESS_ORIGIN ?? 'https://refugionline.com'
+  // Cada cuántos minutos se relee el saldo de la caja mientras el panel está abierto (2 a 240).
+  const webgunCashierRefreshMinutes = Number(process.env.WEBGUN_CASHIER_REFRESH_MIN ?? 10)
+  if (!Number.isInteger(webgunCashierRefreshMinutes) || webgunCashierRefreshMinutes < 2 || webgunCashierRefreshMinutes > 240) {
+    throw new Error('WEBGUN_CASHIER_REFRESH_MIN debe ser un entero entre 2 y 240')
+  }
   if (webgunRegistrationMode === 'live') {
     const accessUrl = new URL(webgunAccessOrigin)
     if (accessUrl.protocol !== 'https:' || accessUrl.href !== `${accessUrl.origin}/`) {
@@ -65,6 +70,7 @@ export function loadConfig() {
     webgunRechargeMode,
     webgunWithdrawalMode,
     webgunAccessOrigin,
+    webgunCashierRefreshMinutes,
     webgunMessageKey,
     webgunRegistrationAllowlist: parseOperationAllowlist(process.env.WEBGUN_REGISTRATION_ALLOWLIST, 'WEBGUN_REGISTRATION_ALLOWLIST'),
     webgunRechargeAllowlist: parseOperationAllowlist(process.env.WEBGUN_RECHARGE_ALLOWLIST, 'WEBGUN_RECHARGE_ALLOWLIST'),

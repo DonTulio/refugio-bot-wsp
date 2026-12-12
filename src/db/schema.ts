@@ -199,3 +199,17 @@ export const agentLogs = mysqlTable('agent_logs', {
   index('agent_logs_created_idx').on(table.createdAt),
   index('agent_logs_outcome_idx').on(table.outcome, table.createdAt),
 ])
+
+// Saldo de la caja leído por el worker (una sola fila, id = 1). El panel lo consulta sin abrir el navegador.
+export const cashierBalance = mysqlTable('cashier_balance', {
+  id: int('id').primaryKey(),
+  balance: bigint('balance', { mode: 'number' }),
+  readAt: timestamp('read_at'),
+  source: mysqlEnum('source', ['operation', 'scheduled', 'manual']),
+  // Leído al iniciar sesión, antes de la operación que vino después: por confirmar.
+  dirty: boolean('dirty').notNull().default(false),
+  requestedAt: timestamp('requested_at'),
+  panelSeenAt: timestamp('panel_seen_at'),
+  attemptAt: timestamp('attempt_at'),
+  error: varchar('error', { length: 80 }),
+})

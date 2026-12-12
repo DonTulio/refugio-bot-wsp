@@ -33,7 +33,7 @@ const ADMIN_EVENTS: Record<string, string> = {
   'message.retry': 'Reintentó un mensaje', 'request.approved': 'Aprobó una solicitud', 'request.panel_recharge': 'Recargó desde el panel', 'request.rejected': 'Rechazó una solicitud',
   'withdrawal.payout_confirmed': 'Informó transferencia', 'withdrawal.payout_problem': 'Informó problema al transferir',
   'withdrawal.debit_manually_confirmed': 'Confirmó descuento manual', 'withdrawal.no_debit_manually_confirmed': 'Confirmó que no hubo descuento',
-  'simulator.message': 'Usó el simulador',
+  'simulator.message': 'Usó el simulador', 'cashier.refresh_requested': 'Pidió actualizar el saldo de la caja',
   'user.created': 'Creó un usuario', 'user.updated': 'Modificó un usuario', 'user.password_reset': 'Restableció una contraseña',
   'admin.profile.updated': 'Cambió su nombre visible', 'admin.password_changed': 'Cambió su contraseña',
   'admin.password_change_failed': 'Falló al cambiar su contraseña',

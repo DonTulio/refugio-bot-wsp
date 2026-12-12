@@ -4,7 +4,7 @@ import Icon from '../components/Icon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusChip from '../components/StatusChip.vue'
 import type { IconName } from '../icons'
-import { displayName, money, operationStatus, store } from '../store'
+import { act, displayName, money, operationStatus, post, store } from '../store'
 import { kindLabel, phoneOf } from '../thread'
 
 const status = computed(() => operationStatus(store.admin))
@@ -29,6 +29,32 @@ const nameOf = (jid: string) => {
   const contact = store.contacts.find(item => item.jid === jid)
   return contact?.customerName || contact?.name || phoneOf(jid)
 }
+// Saldo de la caja: lo lee el worker; aquí solo se muestra y se puede pedir una lectura.
+function ago(value: string | null) {
+  void store.tick // se recalcula con cada actualización del panel
+  if (!value) return ''
+  const minutes = Math.max(0, Math.round((Date.now() - new Date(value).getTime()) / 60_000))
+  if (minutes < 1) return 'hace un momento'
+  if (minutes < 60) return `hace ${minutes} min`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `hace ${hours} h` : new Date(value).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+const cashier = computed(() => store.cashier)
+const cashierNote = computed(() => {
+  const value = cashier.value
+  if (!value) return 'Cargando…'
+  if (!value.workerExpected) return value.readAt
+    ? `Última lectura ${ago(value.readAt)}. El worker de la caja está apagado.`
+    : 'El worker de la caja está apagado: no hay operaciones reales habilitadas.'
+  if (value.pending) return 'Actualizando: el worker lo lee apenas esté libre.'
+  if (value.error && (!value.readAt || (value.attemptAt ?? '') > value.readAt)) return 'No se pudo leer en el último intento. Se reintentará más tarde.'
+  if (!value.readAt) return `Se leerá en los próximos minutos con el panel abierto.`
+  if (value.dirty) return `Leído ${ago(value.readAt)}, antes de la última operación. Se actualizará en breve.`
+  return `Actualizado ${ago(value.readAt)} · se relee cada ${value.intervalMinutes} min con el panel abierto.`
+})
+function refreshCashier() {
+  void act(() => post('/api/admin/cashier/refresh'), 'Saldo pedido: el worker lo lee apenas esté libre.')
+}
 const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''
 </script>
 
@@ -49,7 +75,20 @@ const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL',
     </RouterLink>
   </section>
 
-  <section aria-label="Actividad" class="grid grid-cols-2 gap-3 md:gap-4 lg:grid-cols-3">
+  <section aria-label="Actividad" class="grid grid-cols-2 gap-3 md:gap-4 lg:grid-cols-5">
+    <div class="card col-span-2 p-4 md:p-5" aria-live="polite">
+      <div class="flex items-center justify-between gap-2">
+        <p class="flex items-center gap-2 text-sm font-medium text-mist"><Icon name="wallet" class="size-5 text-gold" />Saldo de la caja</p>
+        <button v-if="cashier?.workerExpected" type="button" class="btn-ghost size-9 shrink-0 p-0" :disabled="store.busy || !cashier.canRefresh"
+          :title="cashier.canRefresh ? 'Actualizar saldo' : 'Disponible un minuto después de la última lectura'" aria-label="Actualizar saldo de la caja" @click="refreshCashier">
+          <Icon name="arrow-clockwise" class="size-4" :class="cashier.pending ? 'animate-spin' : ''" />
+        </button>
+      </div>
+      <p class="mt-3 text-3xl font-semibold" :class="cashier?.balance === null || cashier?.balance === undefined ? 'text-white/40' : cashier.dirty ? 'text-white/70' : ''">
+        {{ cashier?.balance === null || cashier?.balance === undefined ? 'Sin lectura' : `${money(cashier.balance)} CLP` }}
+      </p>
+      <p class="mt-2 text-xs text-white/50">{{ cashierNote }}</p>
+    </div>
     <div class="card p-4 md:p-5">
       <p class="text-sm font-medium text-mist">Clientes</p>
       <p class="mt-3 text-3xl font-semibold">{{ clients.length }}</p>
@@ -67,7 +106,7 @@ const when = (value?: string) => value ? new Date(value).toLocaleString('es-CL',
     </div>
   </section>
 
-  <div class="grid gap-4 xl:grid-cols-2">
+  <div class="grid gap-4 *:min-w-0 xl:grid-cols-2">
     <section class="card p-5" aria-labelledby="atencion">
       <div class="flex items-center justify-between">
         <h2 id="atencion" class="text-lg font-semibold">Requieren atención</h2>

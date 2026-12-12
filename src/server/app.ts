@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import { and, desc, eq, gt, inArray } from 'drizzle-orm'
-import { admins, adminSessions, agentLogs, auditEvents, contacts, incomingMessages, outgoingMessages, requests, requestEvents, transferSettings, webgunAccounts } from '../db/schema.js'
+import { admins, adminSessions, agentLogs, auditEvents, cashierBalance, contacts, incomingMessages, outgoingMessages, requests, requestEvents, transferSettings, webgunAccounts } from '../db/schema.js'
 import { newSessionToken, tokenHash, verifyPassword } from '../auth/crypto.js'
 import { FlowService } from '../flow/service.js'
 import { recordAdminAudit } from '../audit/events.js'
 import { actorName, type Role } from '../auth/users.js'
 import { registerUserRoutes } from './users.js'
+import { manualPending, manualRefreshAllowed } from '../webgun/cashier.js'
 import { parseEvolutionWebhook } from '../whatsapp/evolution.js'
 import type { AppConfig } from '../config.js'
 import type { Database } from '../db/client.js'
@@ -259,6 +260,41 @@ export function createApp(config: AppConfig, db: Database, pool: Pool) {
       rows.map(({ adminUsername, adminDisplayName, adminHidden, ...row }) =>
         ({ ...row, admin: actorName({ username: adminUsername, displayName: adminDisplayName, hidden: adminHidden }) }))
     return { events: named(events), agent, audit: named(audit) }
+  })
+
+  // Saldo de la caja: lo lee el worker; consultar esta ruta marca el panel como abierto (lectura programada).
+  const workerExpected = [config.webgunRegistrationMode, config.webgunRechargeMode, config.webgunWithdrawalMode].includes('live')
+  async function cashierState() {
+    const [row] = await db.select().from(cashierBalance).where(eq(cashierBalance.id, 1)).limit(1)
+    if (row) return row
+    await db.insert(cashierBalance).values({ id: 1 }).onDuplicateKeyUpdate({ set: { id: 1 } })
+    return (await db.select().from(cashierBalance).where(eq(cashierBalance.id, 1)).limit(1))[0]
+  }
+  function cashierView(row: typeof cashierBalance.$inferSelect) {
+    return { balance: row.balance, readAt: row.readAt, source: row.source, dirty: row.dirty, error: row.error,
+      attemptAt: row.attemptAt, pending: manualPending(row), canRefresh: workerExpected && manualRefreshAllowed(row, new Date()),
+      workerExpected, intervalMinutes: config.webgunCashierRefreshMinutes }
+  }
+
+  app.get('/api/admin/cashier', async (request, reply) => {
+    if (!await adminAccess(request, reply)) return
+    const row = await cashierState()
+    const now = new Date()
+    if (now.getTime() - (row.panelSeenAt?.getTime() ?? 0) > 30_000) {
+      await db.update(cashierBalance).set({ panelSeenAt: now }).where(eq(cashierBalance.id, 1))
+    }
+    return cashierView(row)
+  })
+
+  app.post('/api/admin/cashier/refresh', async (request, reply) => {
+    const admin = await adminAccess(request, reply, true)
+    if (!admin) return
+    if (!workerExpected) return reply.code(409).send({ error: 'El worker de la caja no está activo: no hay operaciones reales habilitadas.' })
+    const row = await cashierState()
+    if (!manualRefreshAllowed(row, new Date())) return reply.code(429).send({ error: 'Espera un minuto entre actualizaciones del saldo.' })
+    await db.update(cashierBalance).set({ requestedAt: new Date(), panelSeenAt: new Date() }).where(eq(cashierBalance.id, 1))
+    await recordAdminAudit(db, { adminId: admin.id, event: 'cashier.refresh_requested' })
+    return cashierView(await cashierState())
   })
 
   app.get('/api/admin/settings/recharge', async (request, reply) => {

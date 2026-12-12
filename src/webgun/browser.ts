@@ -1,4 +1,8 @@
 import { chromium, type Frame, type Page } from 'playwright'
+import { parseCashierBalance } from './cashier.js'
+
+// onCashierBalance: cada inicio de sesión aprovecha para leer el saldo de la caja (cabecera, arriba a la derecha).
+export type WebgunSettings = { url: string; username: string; password: string; onCashierBalance?: (balance: number) => void }
 
 export type RegistrationResult = { user: string; password: string; amount: number; accessUrl: string }
 export type RechargeResult = { user: string; amount: number; previousBalance: number }
@@ -71,13 +75,36 @@ function checkedLoginUrl(url: string): URL {
   return loginUrl
 }
 
-async function openWebgun(page: Page, settings: { url: string; username: string; password: string }): Promise<Frame> {
+// Busca «.right .money» en la página y en sus marcos; el texto sin la moneda es el saldo («76 041.00»).
+async function cashierFromPage(page: Page, timeoutMs: number): Promise<number> {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    for (const frame of page.frames()) {
+      // Solo los nodos de texto propios: la moneda va en un <span class="currency"> aparte.
+      const text = await frame.locator('.right .money').first().evaluate(element => Array.from(element.childNodes as ArrayLike<{ nodeType: number; textContent: string | null }>)
+        .filter(node => node.nodeType === 3).map(node => node.textContent ?? '').join(''), undefined, { timeout: 250 }).catch(() => null)
+      if (text?.trim()) return parseCashierBalance(text)
+    }
+    await page.waitForTimeout(250)
+  }
+  throw new Error('CASHIER_BALANCE_UNAVAILABLE')
+}
+
+async function login(page: Page, settings: WebgunSettings): Promise<void> {
   const loginUrl = checkedLoginUrl(settings.url)
   await page.goto(loginUrl.href, { waitUntil: 'domcontentloaded', timeout: 30_000 })
   await page.locator('input[name="login.login"]:visible').first().fill(settings.username)
   await page.locator('input[name="login.password"]:visible').first().fill(settings.password)
   await page.getByText('Iniciar sesión', { exact: true }).filter({ visible: true }).first().click()
   await page.waitForURL(/\/ltcashier\/main\.php/, { timeout: 20_000 })
+}
+
+async function openWebgun(page: Page, settings: WebgunSettings): Promise<Frame> {
+  await login(page, settings)
+  // Lectura de paso: si falla no afecta la operación.
+  if (settings.onCashierBalance) {
+    try { settings.onCashierBalance(await cashierFromPage(page, 5_000)) } catch { /* sin lectura */ }
+  }
   await page.getByRole('link', { name: 'WebGun', exact: true }).filter({ visible: true }).first().click()
   return webgunFrame(page)
 }
@@ -90,8 +117,7 @@ async function modalValues(modal: ReturnType<Frame['locator']>): Promise<Record<
   }))) as Promise<Record<string, string>>
 }
 
-export async function createWebgunAccount(settings: { url: string; username: string; password: string;
-  accessOrigin: string }, amount: number, beforeSubmit: () => Promise<void>): Promise<RegistrationResult> {
+export async function createWebgunAccount(settings: WebgunSettings & { accessOrigin: string }, amount: number, beforeSubmit: () => Promise<void>): Promise<RegistrationResult> {
   checkedLoginUrl(settings.url)
   if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('WEBGUN_AMOUNT_INVALID')
   const browser = await chromium.launch({ headless: true })
@@ -113,7 +139,7 @@ export async function createWebgunAccount(settings: { url: string; username: str
   }
 }
 
-export async function rechargeWebgunAccount(settings: { url: string; username: string; password: string },
+export async function rechargeWebgunAccount(settings: WebgunSettings,
   user: string, amount: number, beforeSubmit: () => Promise<void>): Promise<RechargeResult> {
   checkedLoginUrl(settings.url)
   if (!/^\d{6}$/.test(user)) throw new Error('WEBGUN_USER_INVALID')
@@ -140,7 +166,7 @@ export async function rechargeWebgunAccount(settings: { url: string; username: s
   }
 }
 
-export async function withdrawWebgunFunds(settings: { url: string; username: string; password: string },
+export async function withdrawWebgunFunds(settings: WebgunSettings,
   user: string, amount: number, beforeConfirm: () => Promise<void>): Promise<WithdrawalResult> {
   checkedLoginUrl(settings.url)
   if (!/^\d{6}$/.test(user)) throw new Error('WEBGUN_USER_INVALID')
@@ -171,7 +197,7 @@ export async function withdrawWebgunFunds(settings: { url: string; username: str
   }
 }
 
-export async function readWebgunBalance(settings: { url: string; username: string; password: string }, user: string): Promise<number> {
+export async function readWebgunBalance(settings: WebgunSettings, user: string): Promise<number> {
   checkedLoginUrl(settings.url)
   if (!/^\d{6}$/.test(user)) throw new Error('WEBGUN_USER_INVALID')
   const browser = await chromium.launch({ headless: true })
@@ -187,6 +213,21 @@ export async function readWebgunBalance(settings: { url: string; username: strin
       const balance = parseBalanceLegend(await frame.locator('#request-withdrawal .form-legend').innerText())
       if (!Number.isSafeInteger(balance)) throw new Error('WEBGUN_BALANCE_UNAVAILABLE')
       return balance
+    } finally { await context.close() }
+  } finally { await browser.close() }
+}
+
+/** Solo inicia sesión y lee el saldo de la caja; no toca ningún formulario. */
+export async function readCashierBalance(settings: WebgunSettings): Promise<number> {
+  checkedLoginUrl(settings.url)
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const context = await browser.newContext({ acceptDownloads: false })
+    try {
+      context.setDefaultTimeout(15_000)
+      const page = await context.newPage()
+      await login(page, settings)
+      return await cashierFromPage(page, 15_000)
     } finally { await context.close() }
   } finally { await browser.close() }
 }
