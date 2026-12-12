@@ -1,0 +1,166 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import Icon from '../components/Icon.vue'
+import StatusChip from '../components/StatusChip.vue'
+import { act, money, post, store, type ContactRow } from '../store'
+import { buildThread, kindLabel, openRequestFor, phoneOf, sameDay,
+  type IncomingRow, type OutgoingRow, type RequestSummary, type ThreadItem } from '../thread'
+
+// Chats al estilo WhatsApp: lista de conversaciones a la izquierda y el historial a la derecha.
+// En celular se ve una cosa a la vez: la lista o el chat abierto.
+const route = useRoute()
+const router = useRouter()
+const selected = computed(() => typeof route.params.jid === 'string' && route.params.jid ? route.params.jid : null)
+const search = ref('')
+const thread = ref<ThreadItem[]>([])
+const contactRequests = ref<RequestSummary[]>([])
+const loadError = ref('')
+const loading = ref(false)
+const scroller = ref<HTMLElement | null>(null)
+
+// El número del admin aparece aunque nunca haya escrito, para ver los avisos que recibe.
+const adminJid = computed(() => store.admin?.whatsappJid ?? null)
+const allContacts = computed<ContactRow[]>(() => {
+  const list = store.contacts.map(contact => ({ ...contact, isAdmin: contact.isAdmin || contact.jid === adminJid.value }))
+  if (adminJid.value && !list.some(contact => contact.jid === adminJid.value)) {
+    list.unshift({ jid: adminJid.value, name: null, customerName: null, webgunUser: null, lastMessageAt: '', isAdmin: true })
+  }
+  return list
+})
+const filtered = computed(() => {
+  const term = search.value.trim().toLocaleLowerCase('es')
+  if (!term) return allContacts.value
+  return allContacts.value.filter(contact => [contact.customerName, contact.name, phoneOf(contact.jid), contact.webgunUser]
+    .some(value => value?.toLocaleLowerCase('es').includes(term)))
+})
+const current = computed(() => allContacts.value.find(contact => contact.jid === selected.value)
+  ?? (selected.value ? { jid: selected.value, name: null, customerName: null, webgunUser: null, lastMessageAt: '', isAdmin: false } : null))
+
+function title(contact: ContactRow) { return contact.isAdmin ? `${contact.name ?? 'Administrador'} (admin)` : contact.customerName || contact.name || phoneOf(contact.jid) }
+function initials(contact: ContactRow) {
+  const name = contact.isAdmin ? 'Admin' : contact.customerName || contact.name
+  if (!name) return '#'
+  return name.split(/\s+/).slice(0, 2).map(part => part.charAt(0).toLocaleUpperCase('es')).join('')
+}
+function time(date: Date) { return date.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) }
+function day(date: Date) {
+  const text = date.toLocaleDateString('es-CL', { weekday: 'long', day: 'numeric', month: 'long' })
+  return text.charAt(0).toLocaleUpperCase('es') + text.slice(1)
+}
+function lastSeen(value: string) {
+  if (!value) return ''
+  const date = new Date(value)
+  return sameDay(date, new Date()) ? time(date) : date.toLocaleDateString('es-CL', { day: '2-digit', month: '2-digit' })
+}
+function delivery(item: ThreadItem) {
+  return item.direction === 'in' ? '' : { pending: 'pendiente', sending: 'enviando', sent: '✓', failed: 'falló' }[item.status] ?? item.status
+}
+function open(jid: string) { void router.push(`/chats/${encodeURIComponent(jid)}`) }
+
+async function load(scrollToEnd: boolean) {
+  const jid = selected.value
+  if (!jid) return
+  if (scrollToEnd) loading.value = true
+  try {
+    const response = await fetch(`/api/admin/conversations/${encodeURIComponent(jid)}`)
+    if (!response.ok) throw new Error('No se pudo cargar la conversación')
+    const data = await response.json() as { incoming: IncomingRow[]; outgoing: OutgoingRow[]; requests: RequestSummary[] }
+    if (selected.value !== jid) return
+    const box = scroller.value
+    const nearEnd = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 80
+    const previous = thread.value.length
+    thread.value = buildThread(data.incoming, data.outgoing)
+    contactRequests.value = data.requests
+    loadError.value = ''
+    if (scrollToEnd || (nearEnd && thread.value.length !== previous)) {
+      await nextTick()
+      if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
+    }
+  } catch (cause) { loadError.value = cause instanceof Error ? cause.message : 'Error de conexión' }
+  finally { loading.value = false }
+}
+watch(selected, () => { thread.value = []; contactRequests.value = []; void load(true) }, { immediate: true })
+watch(() => store.tick, () => { void load(false) })
+
+function retry(id: number) { void act(() => post(`/api/admin/messages/${id}/retry`), 'Mensaje reencolado.') }
+</script>
+
+<template>
+  <h1 class="sr-only">Chats</h1>
+  <section class="card grid h-[calc(100dvh-7.5rem)] min-h-[32rem] overflow-hidden lg:h-[calc(100dvh-4rem)] md:grid-cols-[20rem_minmax(0,1fr)]">
+    <!-- Lista de conversaciones -->
+    <aside class="min-h-0 flex-col border-white/10 md:flex md:border-r" :class="selected ? 'hidden' : 'flex'" aria-label="Conversaciones">
+      <div class="border-b border-white/10 p-3">
+        <label class="relative block">
+          <span class="sr-only">Buscar conversación</span>
+          <Icon name="magnifying-glass" class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-mist" />
+          <input v-model="search" type="search" placeholder="Buscar nombre, número o usuario" class="field pl-9" />
+        </label>
+      </div>
+      <p v-if="!filtered.length" class="px-4 py-8 text-center text-sm text-mist">Sin conversaciones.</p>
+      <ul class="flex-1 overflow-y-auto">
+        <li v-for="contact in filtered" :key="contact.jid">
+          <button type="button" class="flex w-full items-center gap-3 border-b border-white/5 px-3 py-3 text-left transition duration-200 ease-out-soft hover:bg-white/5"
+            :class="contact.jid === selected ? 'bg-gold/10' : ''" :aria-current="contact.jid === selected ? 'true' : undefined" @click="open(contact.jid)">
+            <span class="grid size-10 shrink-0 place-items-center rounded-full text-sm font-semibold" :class="contact.isAdmin ? 'bg-gold text-ink' : 'bg-raised text-white'">{{ initials(contact) }}</span>
+            <span class="min-w-0 flex-1">
+              <span class="flex items-center justify-between gap-2"><span class="truncate text-sm font-medium">{{ title(contact) }}</span><span class="shrink-0 text-xs text-mist">{{ lastSeen(contact.lastMessageAt) }}</span></span>
+              <span class="mt-0.5 block truncate text-xs text-mist">{{ phoneOf(contact.jid) }}{{ contact.webgunUser ? ` · ${contact.webgunUser}` : contact.isAdmin ? '' : ' · sin cuenta' }}</span>
+              <span v-if="openRequestFor(store.requests, contact.jid)" class="mt-1 flex items-center gap-1">
+                <span class="text-xs text-white/60">{{ kindLabel(openRequestFor(store.requests, contact.jid)!.kind) }}</span>
+                <StatusChip :status="openRequestFor(store.requests, contact.jid)!.status" />
+              </span>
+            </span>
+          </button>
+        </li>
+      </ul>
+    </aside>
+
+    <!-- Conversación -->
+    <div class="min-h-0 min-w-0 flex-col bg-ink/40 md:flex" :class="selected ? 'flex' : 'hidden'">
+      <div v-if="!current" class="m-auto flex flex-col items-center gap-3 p-8 text-center">
+        <Icon name="chats-circle" class="size-10 text-mist" />
+        <p class="text-sm text-mist">Elige una conversación para ver el historial con el bot.</p>
+      </div>
+      <template v-else>
+        <header class="flex items-center gap-3 border-b border-white/10 bg-navy px-4 py-3">
+          <RouterLink to="/chats" class="btn-ghost size-9 p-0 md:hidden" aria-label="Volver a la lista"><Icon name="arrow-left" class="size-4" /></RouterLink>
+          <span class="grid size-10 shrink-0 place-items-center rounded-full text-sm font-semibold" :class="current.isAdmin ? 'bg-gold text-ink' : 'bg-raised'">{{ initials(current) }}</span>
+          <div class="min-w-0 flex-1">
+            <p class="truncate font-semibold">{{ title(current) }}</p>
+            <p class="truncate text-xs text-mist">{{ [phoneOf(current.jid), current.webgunUser ? `Usuario ${current.webgunUser}` : ''].filter(Boolean).join(' · ') }}</p>
+          </div>
+        </header>
+        <div v-if="contactRequests.length" class="flex gap-2 overflow-x-auto border-b border-white/10 bg-navy/60 px-4 py-2">
+          <span v-for="request in contactRequests.slice(0, 6)" :key="request.code" class="flex shrink-0 items-center gap-2 rounded-xl bg-surface px-3 py-1 text-xs" :title="request.code">
+            {{ kindLabel(request.kind) }} {{ money(request.approvedAmount ?? request.requestedAmount) }}<StatusChip :status="request.status" />
+          </span>
+        </div>
+        <p v-if="loadError" role="alert" class="bg-ruby/15 px-4 py-2 text-sm text-[#ff8a90]">{{ loadError }}</p>
+        <div ref="scroller" class="flex-1 overflow-y-auto px-4 py-4" aria-live="polite">
+          <div v-if="loading" class="flex flex-col gap-3" aria-label="Cargando conversación">
+            <div v-for="n in 4" :key="n" class="h-12 animate-pulse rounded-2xl bg-white/5" :class="n % 2 ? 'mr-auto w-2/3' : 'ml-auto w-1/2'"></div>
+          </div>
+          <p v-else-if="!thread.length" class="py-10 text-center text-sm text-mist">Sin mensajes todavía.</p>
+          <template v-for="(item, index) in thread" :key="item.key">
+            <p v-if="index === 0 || !sameDay(thread[index - 1].at, item.at)" class="py-3 text-center"><span class="rounded-full bg-navy px-3 py-1 text-xs text-mist">{{ day(item.at) }}</span></p>
+            <div class="mb-2 flex" :class="item.direction === 'out' ? 'justify-end' : 'justify-start'">
+              <div class="max-w-[80%] rounded-2xl px-3 py-2 text-sm" :class="item.direction === 'out'
+                ? (item.status === 'failed' ? 'rounded-br-sm bg-ruby/20 text-[#ffc2c5]' : 'rounded-br-sm bg-[#1f6f54] text-white')
+                : 'rounded-bl-sm bg-raised text-white'">
+                <p v-if="item.mediaMime" class="mb-1 flex items-center gap-1 text-xs opacity-80"><Icon name="paperclip" class="size-3" />{{ item.mediaMime.startsWith('image/') ? 'Imagen' : 'Archivo' }}</p>
+                <p v-if="item.text" class="whitespace-pre-wrap break-words">{{ item.text }}</p>
+                <p class="mt-1 text-right text-[11px] opacity-70">{{ time(item.at) }}<span v-if="delivery(item)"> · {{ delivery(item) }}</span></p>
+                <button v-if="item.status === 'failed' && item.outgoingId" type="button" :disabled="store.busy" class="btn-ghost mt-1 px-2 py-1 text-xs" @click="retry(item.outgoingId)">
+                  <Icon name="arrow-clockwise" class="size-3" />Reintentar envío
+                </button>
+              </div>
+            </div>
+          </template>
+        </div>
+        <footer class="border-t border-white/10 bg-navy px-4 py-3 text-center text-xs text-mist">El bot atiende esta conversación. Las respuestas se envían por WhatsApp.</footer>
+      </template>
+    </div>
+  </section>
+</template>

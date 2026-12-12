@@ -1,0 +1,19 @@
+{
+  "name": "Refugio Online · Administración",
+  "short_name": "Refugio Admin",
+  "description": "Panel de administración de Refugio Online: solicitudes, chats, contactos y auditoría.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "lang": "es-CL",
+  "background_color": "#141b30",
+  "theme_color": "#1d2640",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

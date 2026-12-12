@@ -1,139 +1,145 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
-import Conversations from './Conversations.vue'
-import Audit from './Audit.vue'
-import { kindLabel, phoneOf, statusLabel } from './thread'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import Icon from './components/Icon.vue'
+import type { IconName } from './icons'
+import { login, logout, message, operationStatus, start, store } from './store'
 
-type Session = { username: string; csrfToken: string }
-type AdminInfo = { whatsappJid: string | null; whatsappMode: string; webgunRegistrationMode: string; webgunRegistrationRestricted: boolean; webgunRechargeMode: string; webgunRechargeRestricted: boolean; webgunWithdrawalMode: string; webgunWithdrawalRestricted: boolean; agentEnabled: boolean; model: string }
-type RequestRow = { id: string; code: string; contactJid: string; kind: string; status: string; requestedAmount: number | null; approvedAmount: number | null; hasProof: number; summary: string | null }
-type ContactRow = { jid: string; name: string | null; customerName: string | null; webgunUser: string | null; lastMessageAt: string; isAdmin: boolean }
-const session = ref<Session | null>(null)
-const admin = ref<AdminInfo | null>(null)
-const requests = ref<RequestRow[]>([])
-const tick = ref(0)
-const auditJid = ref<string | null>(null)
-const contacts = ref<ContactRow[]>([])
-const transferInstructions = ref('')
-const username = ref(''), password = ref(''), phone = ref(''), sender = ref(''), messageText = ref('')
-const file = ref<File | null>(null)
-const error = ref(''), notice = ref(''), busy = ref(false), loading = ref(true)
-let refreshTimer: ReturnType<typeof setInterval> | undefined
+const route = useRoute()
+const menuOpen = ref(false)
+const username = ref(''), password = ref(''), loginError = ref(''), loggingIn = ref(false)
 
-async function refresh() {
-  if (!session.value) return
-  try {
-    const [meResponse, requestsResponse, contactsResponse, settingsResponse] = await Promise.all([
-      fetch('/api/admin/me'), fetch('/api/admin/requests'), fetch('/api/admin/contacts'),
-      fetch('/api/admin/settings/recharge')])
-    if (!meResponse.ok || !requestsResponse.ok || !contactsResponse.ok || !settingsResponse.ok) throw new Error('No se pudo actualizar el panel')
-    admin.value = await meResponse.json() as AdminInfo
-    if (document.activeElement?.id !== 'admin-phone') phone.value = admin.value.whatsappJid ?? ''
-    requests.value = (await requestsResponse.json() as { requests: RequestRow[] }).requests
-    contacts.value = (await contactsResponse.json() as { contacts: ContactRow[] }).contacts
-    const settings = await settingsResponse.json() as { instructions: string }
-    if (document.activeElement?.id !== 'transfer-instructions') transferInstructions.value = settings.instructions
-    tick.value++
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
+type NavItem = { to: string; label: string; icon: IconName; badge?: () => number }
+const pendingCount = () => store.requests.filter(item => ['awaiting_approval', 'needs_review', 'awaiting_payout'].includes(item.status)).length
+const nav: NavItem[] = [
+  { to: '/', label: 'Inicio', icon: 'house' },
+  { to: '/solicitudes', label: 'Solicitudes', icon: 'list-checks', badge: pendingCount },
+  { to: '/chats', label: 'Chats', icon: 'chats-circle' },
+  { to: '/contactos', label: 'Contactos', icon: 'address-book' },
+  { to: '/auditoria', label: 'Auditoría', icon: 'scroll' },
+  { to: '/configuracion', label: 'Configuración', icon: 'gear-six' },
+]
+const status = computed(() => operationStatus(store.admin))
+const active = (to: string) => to === '/' ? route.path === '/' : route.path.startsWith(to)
+watch(() => route.fullPath, () => { menuOpen.value = false; store.notice = '' })
+
+// Instalación como aplicación (PWA): el navegador avisa cuando se puede instalar.
+type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }
+const installPrompt = ref<InstallPrompt | null>(null)
+const onInstallable = (event: Event) => { event.preventDefault(); installPrompt.value = event as InstallPrompt }
+const onInstalled = () => { installPrompt.value = null }
+async function install() {
+  const prompt = installPrompt.value
+  if (!prompt) return
+  await prompt.prompt()
+  await prompt.userChoice
+  installPrompt.value = null
 }
-onMounted(async () => {
-  try { const response = await fetch('/api/auth/session'); if (response.ok) { session.value = await response.json() as Session; await refresh() } }
-  catch { error.value = 'No se pudo conectar con el servidor.' }
-  finally { loading.value = false }
-  refreshTimer = setInterval(() => { void refresh() }, 5000)
+
+onMounted(() => {
+  window.addEventListener('beforeinstallprompt', onInstallable)
+  window.addEventListener('appinstalled', onInstalled)
+  void start()
 })
-onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
+onUnmounted(() => {
+  window.removeEventListener('beforeinstallprompt', onInstallable)
+  window.removeEventListener('appinstalled', onInstalled)
+})
 
-async function post(path: string, body: object) {
-  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session.value?.csrfToken ?? '' }, body: JSON.stringify(body) })
-  const result = await response.json() as { error?: string }
-  if (!response.ok) throw new Error(result.error ?? 'No se pudo completar la acción')
-  return result
-}
-async function login() {
-  busy.value = true; error.value = ''
-  try {
-    const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: username.value, password: password.value }) })
-    const result = await response.json() as Session & { error?: string }
-    if (!response.ok) throw new Error(result.error ?? 'No se pudo iniciar sesión')
-    session.value = result; password.value = ''; await refresh()
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
-  finally { busy.value = false }
-}
-async function savePhone() {
-  busy.value = true; error.value = ''; notice.value = ''
-  try { await post('/api/admin/me/whatsapp', { phone: phone.value }); notice.value = 'Número guardado.'; await refresh() }
-  catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
-  finally { busy.value = false }
-}
-async function saveTransferInstructions() {
-  busy.value = true; error.value = ''; notice.value = ''
-  try { await post('/api/admin/settings/recharge', { instructions: transferInstructions.value }); notice.value = 'Datos de transferencia guardados.'; await refresh() }
-  catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
-  finally { busy.value = false }
-}
-async function simulate() {
-  busy.value = true; error.value = ''; notice.value = ''
-  try {
-    let mediaData: string | undefined, mediaMime: string | undefined
-    if (file.value) {
-      if (file.value.size > 2_000_000) throw new Error('El comprobante de prueba debe pesar menos de 2 MB')
-      mediaMime = file.value.type
-      mediaData = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '')
-        reader.onerror = () => reject(new Error('No se pudo leer el archivo'))
-        reader.readAsDataURL(file.value!)
-      })
-    }
-    await post('/api/admin/simulate', { sender: sender.value, text: messageText.value, mediaData, mediaMime })
-    notice.value = 'Mensaje procesado.'; messageText.value = ''; file.value = null; await refresh()
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
-  finally { busy.value = false }
-}
-async function retryMessage(id: number) {
-  busy.value = true; error.value = ''; notice.value = ''
-  try { await post(`/api/admin/messages/${id}/retry`, {}); notice.value = 'Mensaje reencolado.'; await refresh() }
-  catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
-  finally { busy.value = false }
-}
-async function logout() {
-  busy.value = true
-  try { await post('/api/auth/logout', {}); session.value = null; admin.value = null; requests.value = []; contacts.value = [] }
-  catch (cause) { error.value = cause instanceof Error ? cause.message : 'Error de conexión' }
-  finally { busy.value = false }
-}
-function selectContact(jid: string) { auditJid.value = jid; if (admin.value?.whatsappMode === 'mock') sender.value = phoneOf(jid) }
-function money(value: number | null) { return value === null ? 'Por confirmar' : `$${value.toLocaleString('es-CL')}` }
-function operationStatus() {
-  if (admin.value?.webgunWithdrawalMode === 'live') return admin.value.webgunWithdrawalRestricted ? 'Retiro Webgun limitado' : 'Retiro Webgun activo'
-  if (admin.value?.webgunRechargeMode === 'live') return admin.value.webgunRechargeRestricted ? 'Recarga Webgun limitada' : 'Recarga Webgun activa'
-  if (admin.value?.webgunRegistrationMode === 'live') return admin.value.webgunRegistrationRestricted ? 'Registro Webgun limitado' : 'Registro Webgun activo'
-  return 'Operaciones simuladas'
-}
-function operationDescription() {
-  if (admin.value?.whatsappMode === 'mock') return 'Prueba local: no se envían mensajes reales.'
-  if (admin.value?.webgunWithdrawalMode === 'live') return 'Retiros reales: confirmación del cliente, descuento WebGun y transferencia pendiente del administrador.'
-  if (admin.value?.webgunRechargeMode === 'live') return 'Recargas reales tras aprobación; retiros siguen simulados.'
-  if (admin.value?.webgunRegistrationMode === 'live') return 'Registros reales tras aprobación; recargas y retiros siguen simulados.'
-  return 'WhatsApp conectado; las operaciones siguen simuladas.'
+async function submitLogin() {
+  loggingIn.value = true; loginError.value = ''
+  try { await login(username.value.trim(), password.value); password.value = '' }
+  catch (cause) { loginError.value = message(cause) }
+  finally { loggingIn.value = false }
 }
 </script>
 
 <template>
-  <main class="min-h-screen bg-slate-50 text-slate-900">
-    <header class="border-b border-slate-200 bg-white"><div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-5"><div><p class="text-xs font-semibold uppercase tracking-[0.2em] text-teal-700">Entretenimiento Refugio</p><h1 class="text-xl font-semibold">Administración</h1></div><span class="rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">{{ operationStatus() }}</span></div></header>
-    <div v-if="loading" class="mx-auto max-w-6xl px-6 py-12">Cargando…</div>
-    <div v-else-if="!session" class="mx-auto max-w-md px-6 py-16"><form class="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm" @submit.prevent="login"><h2 class="text-2xl font-semibold">Ingresar</h2><label class="mt-6 block text-sm" for="username">Usuario</label><input id="username" v-model="username" required autocomplete="username" class="mt-2 w-full rounded-lg border border-slate-300 p-2" /><label class="mt-4 block text-sm" for="password">Contraseña</label><input id="password" v-model="password" required type="password" autocomplete="current-password" class="mt-2 w-full rounded-lg border border-slate-300 p-2" /><p v-if="error" role="alert" class="mt-4 text-sm text-red-700">{{ error }}</p><button :disabled="busy" class="mt-6 w-full rounded-lg bg-teal-700 p-2 font-semibold text-white disabled:opacity-50">Ingresar</button></form></div>
-    <div v-else class="mx-auto max-w-6xl space-y-7 px-6 py-10">
-      <div class="flex flex-wrap items-start justify-between gap-4"><div><h2 class="text-2xl font-semibold">Hola, {{ session.username }}</h2><p class="mt-1 text-sm text-slate-600">{{ operationDescription() }}</p></div><button :disabled="busy" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm" @click="logout">Cerrar sesión</button></div>
-      <p v-if="error" role="alert" class="rounded-lg bg-red-50 p-3 text-sm text-red-700">{{ error }}</p><p v-if="notice" role="status" class="rounded-lg bg-teal-50 p-3 text-sm text-teal-800">{{ notice }}</p>
-      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Mi WhatsApp de administrador</h3><p class="mt-1 text-sm text-slate-600">Número con código de país, sin + ni espacios. Agente: {{ admin?.agentEnabled ? admin.model : 'sin clave; interpretación básica local' }}.</p><form class="mt-4 flex flex-wrap gap-3" @submit.prevent="savePhone"><input id="admin-phone" v-model="phone" required placeholder="56912345678" class="min-w-60 flex-1 rounded-lg border border-slate-300 p-2" /><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Guardar número</button></form></section>
-      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Datos de transferencia para recargas</h3><p class="mt-1 text-sm text-slate-600">El bot enviará este texto al cliente antes de pedir el comprobante. Si está vacío, no abrirá nuevas solicitudes de recarga.</p><form class="mt-4 space-y-3" @submit.prevent="saveTransferInstructions"><textarea id="transfer-instructions" v-model="transferInstructions" maxlength="2000" rows="6" placeholder="Titular, RUT, banco, tipo y número de cuenta…" class="w-full rounded-lg border border-slate-300 p-3 text-sm"></textarea><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Guardar datos de transferencia</button></form></section>
-      <section v-if="admin?.whatsappMode === 'mock'" class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Simular mensaje entrante</h3><p class="mt-1 text-sm text-slate-600">Usa un número de cliente. Para decidir, usa tu número de administrador y escribe «sí R…» o «rechazo R…: motivo».</p><form class="mt-4 grid gap-3 md:grid-cols-[220px_1fr_auto]" @submit.prevent="simulate"><input v-model="sender" required placeholder="Número remitente" class="rounded-lg border border-slate-300 p-2" /><input v-model="messageText" placeholder="Mensaje" class="rounded-lg border border-slate-300 p-2" /><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50">Enviar prueba</button><label class="text-sm text-slate-600 md:col-span-3">Comprobante opcional: <input type="file" accept="image/*,application/pdf" @change="file = ($event.target as HTMLInputElement).files?.[0] ?? null" /></label></form></section>
-      <section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"><h3 class="text-lg font-semibold">Solicitudes</h3><p v-if="!requests.length" class="mt-4 text-sm text-slate-500">Aún no hay solicitudes.</p><div v-else class="mt-4 overflow-x-auto"><table class="w-full min-w-[750px] text-left text-sm"><thead><tr class="border-b text-slate-500"><th class="py-2">Código</th><th>Tipo</th><th>Cliente</th><th>Monto</th><th>Estado</th><th>Comprobante</th><th>Destino</th></tr></thead><tbody><tr v-for="item in requests" :key="item.id" class="border-b border-slate-100"><td class="py-3 font-mono font-semibold">{{ item.code }}</td><td>{{ kindLabel(item.kind) }}</td><td>{{ phoneOf(item.contactJid) }}</td><td>{{ money(item.approvedAmount ?? item.requestedAmount) }}</td><td>{{ statusLabel(item.status) }}</td><td>{{ item.hasProof ? 'Sí' : '—' }}</td><td><details v-if="item.kind === 'withdrawal' && item.summary"><summary class="cursor-pointer">Ver datos</summary><p class="mt-2 max-w-xs whitespace-pre-wrap break-words">{{ item.summary }}</p></details><span v-else>—</span></td></tr></tbody></table></div></section>
-      <Conversations :contacts="contacts" :requests="requests" :tick="tick" :admin-jid="admin?.whatsappJid ?? null" :busy="busy" @select="selectContact" @retry="retryMessage" />
-      <Audit :tick="tick" :jid="auditJid" @clear="auditJid = null" />
-    </div>
+  <div v-if="!store.ready" class="grid min-h-dvh place-items-center bg-ink">
+    <img src="/img/logo-refugio.png" alt="Refugio Online" width="227" height="52" class="h-10 w-auto animate-pulse" />
+  </div>
+
+  <!-- Ingreso -->
+  <main v-else-if="!store.session" class="grid min-h-dvh place-items-center bg-ink px-4 py-12">
+    <form class="card w-full max-w-sm p-8" @submit.prevent="submitLogin">
+      <img src="/img/logo-refugio.png" alt="Refugio Online" width="227" height="52" class="h-10 w-auto" />
+      <h1 class="mt-8 text-2xl font-semibold">Panel de administración</h1>
+      <p class="mt-1 text-sm text-mist">Ingresa con tu usuario del equipo.</p>
+      <label class="label mt-6" for="username">Usuario</label>
+      <input id="username" v-model="username" required autocomplete="username" class="field" />
+      <label class="label mt-4" for="password">Contraseña</label>
+      <input id="password" v-model="password" required type="password" autocomplete="current-password" class="field" />
+      <p v-if="loginError || store.error" role="alert" class="mt-4 rounded-xl bg-ruby/15 px-3 py-2 text-sm text-[#ff8a90]">{{ loginError || store.error }}</p>
+      <button :disabled="loggingIn" class="btn-primary mt-6 w-full">{{ loggingIn ? 'Ingresando…' : 'Ingresar' }}</button>
+    </form>
   </main>
+
+  <!-- Panel -->
+  <div v-else class="min-h-dvh bg-ink lg:grid lg:grid-cols-[16rem_minmax(0,1fr)]">
+    <a href="#contenido" class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-gold focus:px-3 focus:py-2 focus:text-ink">Saltar al contenido</a>
+
+    <!-- Barra superior en celular -->
+    <header class="sticky top-0 z-30 flex items-center justify-between border-b border-white/10 bg-navy/90 px-4 py-3 backdrop-blur lg:hidden">
+      <img src="/img/logo-refugio.png" alt="Refugio Online" width="227" height="52" class="h-8 w-auto" />
+      <button type="button" class="btn-ghost size-10 p-0" :aria-expanded="menuOpen" aria-controls="menu-lateral" :aria-label="menuOpen ? 'Cerrar menú' : 'Abrir menú'" @click="menuOpen = !menuOpen">
+        <Icon :name="menuOpen ? 'x' : 'list'" class="size-5" />
+      </button>
+    </header>
+
+    <!-- Menú lateral -->
+    <aside id="menu-lateral" class="fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-white/10 bg-navy transition-transform duration-300 ease-out-soft lg:sticky lg:top-0 lg:h-dvh lg:translate-x-0"
+      :class="menuOpen ? 'translate-x-0' : '-translate-x-full'">
+      <div class="px-6 py-6">
+        <img src="/img/logo-refugio.png" alt="Refugio Online" width="227" height="52" class="h-9 w-auto" />
+        <p class="mt-2 text-xs font-semibold uppercase tracking-widest text-mist">Administración</p>
+      </div>
+      <nav aria-label="Secciones" class="flex-1 overflow-y-auto px-3">
+        <ul class="flex flex-col gap-1">
+          <li v-for="item in nav" :key="item.to">
+            <RouterLink :to="item.to" :aria-current="active(item.to) ? 'page' : undefined"
+              class="flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition duration-300 ease-out-soft"
+              :class="active(item.to) ? 'bg-gold/15 text-gold' : 'text-white/75 hover:bg-white/5 hover:text-white'">
+              <Icon :name="item.icon" class="size-5" />
+              <span class="flex-1">{{ item.label }}</span>
+              <span v-if="item.badge && item.badge() > 0" class="chip bg-ruby text-white">{{ item.badge() }}</span>
+            </RouterLink>
+          </li>
+        </ul>
+      </nav>
+      <div class="flex flex-col gap-3 border-t border-white/10 p-4">
+        <button v-if="installPrompt" type="button" class="btn-ghost w-full" @click="install">
+          <Icon name="download-simple" class="size-4" />Instalar aplicación
+        </button>
+        <div class="flex items-center gap-3">
+          <Icon name="user-circle" class="size-9 text-mist" />
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-sm font-medium">{{ store.session.username }}</p>
+            <p class="truncate text-xs" :class="status.live ? 'text-jade' : 'text-gold-soft'">{{ status.label }}</p>
+          </div>
+          <button type="button" class="btn-ghost size-9 p-0" aria-label="Cerrar sesión" title="Cerrar sesión" :disabled="store.busy" @click="logout">
+            <Icon name="sign-out" class="size-4" />
+          </button>
+        </div>
+      </div>
+    </aside>
+    <div v-if="menuOpen" class="fixed inset-0 z-30 bg-ink/70 backdrop-blur-sm lg:hidden" aria-hidden="true" @click="menuOpen = false"></div>
+
+    <main id="contenido" class="min-w-0 px-4 py-6 md:px-8 md:py-8">
+      <div class="mx-auto flex max-w-7xl flex-col gap-4 *:min-w-0">
+        <p v-if="store.error" role="alert" class="flex items-start gap-2 rounded-xl border border-ruby/40 bg-ruby/10 px-4 py-3 text-sm text-[#ff8a90]">
+          <Icon name="warning" class="mt-0.5 size-4" /><span class="flex-1">{{ store.error }}</span>
+          <button type="button" class="text-white/60 hover:text-white" aria-label="Cerrar aviso" @click="store.error = ''"><Icon name="x" class="size-4" /></button>
+        </p>
+        <p v-if="store.notice" role="status" class="flex items-start gap-2 rounded-xl border border-jade/40 bg-jade/10 px-4 py-3 text-sm text-[#8ff0c8]">
+          <Icon name="check-circle" class="mt-0.5 size-4" /><span class="flex-1">{{ store.notice }}</span>
+          <button type="button" class="text-white/60 hover:text-white" aria-label="Cerrar aviso" @click="store.notice = ''"><Icon name="x" class="size-4" /></button>
+        </p>
+        <RouterView v-slot="{ Component, route: current }">
+          <Transition name="page" mode="out-in">
+            <div :key="String(current.name)" class="flex flex-col gap-4 *:min-w-0"><component :is="Component" /></div>
+          </Transition>
+        </RouterView>
+      </div>
+    </main>
+  </div>
 </template>

@@ -1,4 +1,54 @@
 @import 'tailwindcss';
 
-:root { font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #16262b; background: #f4f7f6; }
+/* Poppins servida localmente (subconjunto latino), igual que la landing de Refugio Online. */
+@font-face { font-family: 'Poppins'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/poppins-400.woff2') format('woff2'); }
+@font-face { font-family: 'Poppins'; font-style: normal; font-weight: 500; font-display: swap; src: url('/fonts/poppins-500.woff2') format('woff2'); }
+@font-face { font-family: 'Poppins'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/poppins-600.woff2') format('woff2'); }
+@font-face { font-family: 'Poppins'; font-style: normal; font-weight: 700; font-display: swap; src: url('/fonts/poppins-700.woff2') format('woff2'); }
+
+/* Paleta de la landing: azul marino de fondo, dorado como acento y rubí para alertas. */
+@theme {
+  --font-sans: 'Poppins', ui-sans-serif, system-ui, sans-serif;
+  --color-ink: #141b30;
+  --color-navy: #1d2640;
+  --color-surface: #242f53;
+  --color-raised: #2c3963;
+  --color-sea: #193f6a;
+  --color-gold: #feae06;
+  --color-gold-soft: #ffcc63;
+  --color-ruby: #e0303a;
+  --color-mist: #8c9fb5;
+  --color-jade: #2fbf8a;
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root { color-scheme: dark; background: var(--color-ink); color: #fff; }
 button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+::selection { background: rgb(254 174 6 / 0.35); }
+
+/* Botones y campos compartidos por todas las páginas. */
+@utility btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold transition duration-300 ease-out-soft active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100; }
+@utility btn-primary { @apply btn bg-gold text-ink hover:bg-gold-soft; }
+@utility btn-ghost { @apply btn border border-white/15 text-white hover:bg-white/10; }
+@utility btn-danger { @apply btn border border-ruby/50 text-[#ff8a90] hover:bg-ruby/15; }
+@layer components {
+  .field { @apply w-full rounded-xl border border-white/10 bg-ink/60 px-3 py-2 text-sm text-white placeholder:text-white/35 transition duration-300 ease-out-soft focus:border-gold/60 focus:outline-none; }
+  .label { @apply mb-2 block text-sm font-medium text-white/80; }
+  .card { @apply rounded-2xl border border-white/10 bg-navy; }
+  .chip { @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium; }
+  .table-base { @apply w-full text-left text-sm; }
+  .table-base thead th { @apply border-b border-white/10 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-mist; }
+  .table-base tbody td { @apply border-b border-white/5 px-3 py-3 align-top; }
+  .table-base tbody tr { @apply transition duration-200 ease-out-soft hover:bg-white/[0.03]; }
+}
+
+:focus-visible { outline: 2px solid var(--color-gold); outline-offset: 2px; }
+
+.page-enter-active { transition: opacity 300ms var(--ease-out-soft), transform 300ms var(--ease-out-soft); }
+.page-enter-from { opacity: 0; transform: translateY(8px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter-active { transition: opacity 200ms linear; }
+  .page-enter-from { transform: none; }
+}
